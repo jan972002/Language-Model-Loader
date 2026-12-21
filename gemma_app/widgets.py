@@ -93,7 +93,6 @@ class ClickableThumb(QLabel):
 
 
 class CodeBlockWidget(QFrame):
-    """Kopiowalna karta dla bloku kodu lub tekstu wygenerowanego z polecenia."""
 
     def __init__(
         self,
@@ -279,7 +278,6 @@ class MessageBubble(QFrame):
         self._root_layout.setContentsMargins(pad_h, pad_v, pad_h, pad_v + 1)
         self._root_layout.setSpacing(6 if appearance.bubble_compact else 8)
 
-        # Nagłówek wiadomości
         hdr_row = QHBoxLayout()
         hdr_row.setContentsMargins(0, 0, 0, 0)
         self._lbl_header = QLabel()
@@ -599,7 +597,7 @@ class ChatViewport(QScrollArea):
 
 
 class AttachmentChip(QFrame):
-    removed = pyqtSignal(str, object)  # kind, Path
+    removed = pyqtSignal(str, object)
 
     def __init__(self, kind: str, path: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -622,7 +620,7 @@ class AttachmentChip(QFrame):
 
 
 class ComposerBox(QFrame):
-    send_requested = pyqtSignal(str, list, list)  # prompt, images, extra_files
+    send_requested = pyqtSignal(str, list, list)
     cancel_requested = pyqtSignal()
 
     def __init__(self, image_exts: list[str] | set[str] | None = None, text_exts: list[str] | set[str] | None = None, parent: QWidget | None = None,) -> None:

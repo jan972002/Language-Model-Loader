@@ -3,7 +3,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QUrl
+from PyQt5.QtCore import QThread, Qt, QUrl
 from PyQt5.QtGui import QDesktopServices, QFont, QKeySequence, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
@@ -35,6 +35,7 @@ from .config import (
     InferenceConfig,
     PythonToolsConfig,
     SettingsManager,
+    WebSearchConfig,
 )
 from .python_tools import (
     ExecutionReport,
@@ -50,6 +51,7 @@ from .runner import LlamaProcessRunner
 from .settings_page import SettingsPage
 from .storage import ChatMessage, Conversation, SessionStore
 from .theme import build_qss
+from .web_search import WebAction, WebReport, WebSearchWorker, parse_web_actions
 from .widgets import ChatViewport, ComposerBox
 
 
@@ -77,6 +79,7 @@ class MainWindow(QMainWindow):
         appearance: AppearanceSettings,
         files_cfg: FilesAndLimitsConfig,
         py_cfg: PythonToolsConfig,
+        web_cfg: WebSearchConfig,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Gemma 3 Desktop Agent")
@@ -87,6 +90,7 @@ class MainWindow(QMainWindow):
         self.appearance = appearance
         self.files_cfg = files_cfg
         self.py_cfg = py_cfg
+        self.web_cfg = web_cfg
         self.store = SessionStore(self.files_cfg.sessions_dir)
         self.runner = LlamaProcessRunner(self)
 
@@ -96,6 +100,15 @@ class MainWindow(QMainWindow):
         self._fallback_actions: list[ToolAction] = []
         self._generated_files: list[Path] = []
         self._auto_steps_used = 0
+
+        self._web_worker: WebSearchWorker | None = None
+        self._web_conv_id: str | None = None
+        self._web_pending_actions: list[WebAction] = []
+        self._web_presearch_context: tuple[str, list[Path], list[Path]] | None = None
+        self._web_sources: list[tuple[str, str]] = []
+        self._web_auto_steps_used = 0
+        self._retired_web_workers: list[QThread] = []
+
         self._shutting_down = False
 
         self._conversations: list[Conversation] = self.store.list_conversations()
@@ -109,6 +122,7 @@ class MainWindow(QMainWindow):
         self._refresh_sidebar()
         self._load_conversation(self.current_conv)
         self._refresh_output_dir_count()
+        self._update_web_toggle_btn()
         self._refresh_tool_panel()
 
         self.resize(max(720, appearance.window_width), max(520, appearance.window_height))
@@ -116,6 +130,9 @@ class MainWindow(QMainWindow):
             self.showMaximized()
         self._apply_sidebar_visibility(appearance.show_sidebar)
         self._update_responsive_topbar()
+
+    def _is_busy(self) -> bool:
+        return self.runner.is_running or self._tool_worker is not None or self._web_worker is not None
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -214,6 +231,7 @@ class MainWindow(QMainWindow):
             appearance=self.appearance,
             files_cfg=self.files_cfg,
             py_cfg=self.py_cfg,
+            web_cfg=self.web_cfg,
             settings_path=self.settings_mgr.path,
             get_window_metrics=self._current_window_metrics,
         )
@@ -239,14 +257,12 @@ class MainWindow(QMainWindow):
         self.viewport = ChatViewport(self.appearance)
         chat_lay.addWidget(self.viewport, 1)
 
-        # Kompaktowy pasek narzędzi Python i gotowych plików (chowa się, gdy pusty)
         self.tool_panel = QFrame()
         self.tool_panel.setFrameShape(QFrame.StyledPanel)
         tp_lay = QVBoxLayout(self.tool_panel)
         tp_lay.setContentsMargins(12, 8, 12, 8)
         tp_lay.setSpacing(6)
 
-        # Wiersz akcji do zatwierdzenia / statusu wykonania
         self._pending_row = QWidget()
         p_lay = QHBoxLayout(self._pending_row)
         p_lay.setContentsMargins(0, 0, 0, 0)
@@ -268,7 +284,27 @@ class MainWindow(QMainWindow):
         p_lay.addWidget(self.btn_cancel_tools)
         tp_lay.addWidget(self._pending_row)
 
-        # Dyskretny przycisk dla zwykłych bloków ```python (gdy model zapomni dopisku -run)
+        self._web_pending_row = QWidget()
+        wp_lay = QHBoxLayout(self._web_pending_row)
+        wp_lay.setContentsMargins(0, 0, 0, 0)
+        wp_lay.setSpacing(6)
+        self.lbl_web_pending = QLabel("")
+        self.lbl_web_pending.setObjectName("SectionHint")
+        self.lbl_web_pending.setWordWrap(True)
+        self.btn_preview_web = QPushButton("Podgląd")
+        self.btn_preview_web.setObjectName("GhostBtn")
+        self.btn_run_web = QPushButton("Szukaj")
+        self.btn_run_web.setObjectName("PrimaryBtn")
+        self.btn_cancel_web = QPushButton("Odrzuć")
+        self.btn_cancel_web.setObjectName("DangerBtn")
+        for b in (self.btn_preview_web, self.btn_run_web, self.btn_cancel_web):
+            b.setCursor(Qt.PointingHandCursor)
+        wp_lay.addWidget(self.lbl_web_pending, 1)
+        wp_lay.addWidget(self.btn_preview_web)
+        wp_lay.addWidget(self.btn_run_web)
+        wp_lay.addWidget(self.btn_cancel_web)
+        tp_lay.addWidget(self._web_pending_row)
+
         self._fallback_row = QWidget()
         fb_lay = QHBoxLayout(self._fallback_row)
         fb_lay.setContentsMargins(0, 0, 0, 0)
@@ -282,7 +318,32 @@ class MainWindow(QMainWindow):
         fb_lay.addWidget(self.btn_run_fallback)
         tp_lay.addWidget(self._fallback_row)
 
-        # Lista wygenerowanych plików do pobrania / otwarcia
+        self._web_sources_row = QWidget()
+        ws_lay = QHBoxLayout(self._web_sources_row)
+        ws_lay.setContentsMargins(0, 0, 0, 0)
+        ws_lay.setSpacing(6)
+        lbl_sources = QLabel("Źródła:")
+        lbl_sources.setObjectName("SectionHint")
+        ws_lay.addWidget(lbl_sources)
+
+        self._web_sources_scroll = QScrollArea()
+        self._web_sources_scroll.setWidgetResizable(True)
+        self._web_sources_scroll.setFrameShape(QFrame.NoFrame)
+        self._web_sources_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._web_sources_scroll.setFixedHeight(36)
+        self._web_sources_inner = QWidget()
+        self._web_sources_inner_lay = QHBoxLayout(self._web_sources_inner)
+        self._web_sources_inner_lay.setContentsMargins(0, 0, 0, 0)
+        self._web_sources_inner_lay.setSpacing(6)
+        self._web_sources_scroll.setWidget(self._web_sources_inner)
+        ws_lay.addWidget(self._web_sources_scroll, 1)
+
+        self.btn_clear_web_sources = QPushButton("Ukryj")
+        self.btn_clear_web_sources.setObjectName("GhostBtn")
+        self.btn_clear_web_sources.setCursor(Qt.PointingHandCursor)
+        ws_lay.addWidget(self.btn_clear_web_sources)
+        tp_lay.addWidget(self._web_sources_row)
+
         self._files_row = QWidget()
         fr_lay = QHBoxLayout(self._files_row)
         fr_lay.setContentsMargins(0, 0, 0, 0)
@@ -330,10 +391,21 @@ class MainWindow(QMainWindow):
 
         status_row = QHBoxLayout()
         status_row.setContentsMargins(24, 0, 24, 0)
+        status_row.setSpacing(8)
         self.lbl_status = QLabel("Gotowy (pierwsza wiadomość załaduje model do VRAM)")
         self.lbl_status.setObjectName("StatusLabel")
         status_row.addWidget(self.lbl_status)
         status_row.addStretch()
+
+        self.btn_toggle_web = QPushButton("🌐 Auto-szukaj: WYŁ.")
+        self.btn_toggle_web.setObjectName("GhostBtn")
+        self.btn_toggle_web.setCheckable(True)
+        self.btn_toggle_web.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_web.setToolTip(
+            "Gdy włączone (tryb Pre-search), każde pytanie najpierw szuka aktualnych informacji w sieci "
+            "zanim trafi do Gemmy."
+        )
+        status_row.addWidget(self.btn_toggle_web)
 
         self.btn_open_outputs = QPushButton("📂 Pliki (0)")
         self.btn_open_outputs.setObjectName("GhostBtn")
@@ -352,7 +424,7 @@ class MainWindow(QMainWindow):
         lay.setSpacing(10)
 
         hdr = QHBoxLayout()
-        lbl = QLabel("Logi procesu (stderr / chat-mode / Python)")
+        lbl = QLabel("Logi procesu (stderr / chat-mode / Python / Internet)")
         lbl.setObjectName("HeaderTitle")
         hdr.addWidget(lbl)
         hdr.addStretch()
@@ -383,10 +455,17 @@ class MainWindow(QMainWindow):
         self.btn_cancel_tools.clicked.connect(self._cancel_or_dismiss_tools)
         self.btn_run_fallback.clicked.connect(self._execute_fallback_actions)
         self.btn_clear_file_chips.clicked.connect(self._clear_file_chips)
+
+        self.btn_preview_web.clicked.connect(self._preview_web_actions)
+        self.btn_run_web.clicked.connect(self._execute_web_pending_actions)
+        self.btn_cancel_web.clicked.connect(self._cancel_or_dismiss_web)
+        self.btn_clear_web_sources.clicked.connect(self._clear_web_sources)
+        self.btn_toggle_web.clicked.connect(self._on_toggle_presearch)
+
         self.btn_open_outputs.clicked.connect(self._open_outputs_folder)
 
         self.composer.send_requested.connect(self._on_send)
-        self.composer.cancel_requested.connect(self.runner.cancel)
+        self.composer.cancel_requested.connect(self._on_cancel_requested)
 
         self.runner.assistant_text_updated.connect(self.viewport.set_assistant_text)
         self.runner.stderr_chunk.connect(self._on_stderr)
@@ -429,7 +508,9 @@ class MainWindow(QMainWindow):
     def _switch_tab(self, index: int) -> None:
         if index == self._TAB_SETTINGS and self.stack.currentIndex() != self._TAB_SETTINGS:
             self._sync_window_metrics_to_appearance()
-            self.settings_page.load_settings(self.cfg, self.appearance, self.files_cfg, self.py_cfg)
+            self.settings_page.load_settings(
+                self.cfg, self.appearance, self.files_cfg, self.py_cfg, self.web_cfg
+            )
         self.stack.setCurrentIndex(index)
         btn = self.nav_group.button(index)
         if btn is not None and not btn.isChecked():
@@ -466,16 +547,41 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._update_responsive_topbar()
 
+    def _update_web_toggle_btn(self) -> None:
+        if not self.web_cfg.enabled:
+            self.btn_toggle_web.setEnabled(False)
+            self.btn_toggle_web.setChecked(False)
+            self.btn_toggle_web.setText("🌐 Sieć: wył.")
+        elif self.web_cfg.presearch_enabled:
+            self.btn_toggle_web.setEnabled(True)
+            self.btn_toggle_web.setChecked(True)
+            self.btn_toggle_web.setText("🌐 Auto-szukaj: WŁ.")
+        else:
+            self.btn_toggle_web.setEnabled(True)
+            self.btn_toggle_web.setChecked(False)
+            self.btn_toggle_web.setText("🌐 Auto-szukaj: WYŁ.")
+
+    def _on_toggle_presearch(self) -> None:
+        if not self.web_cfg.enabled:
+            return
+        self.web_cfg.presearch_enabled = self.btn_toggle_web.isChecked()
+        self._update_web_toggle_btn()
+        self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg, self.web_cfg)
+        state = "włączony" if self.web_cfg.presearch_enabled else "wyłączony"
+        self.lbl_status.setText(f"Tryb Pre-search (szukanie przed pytaniem): {state}")
+
     def _on_settings_applied(
         self,
         new_cfg: InferenceConfig,
         new_app: AppearanceSettings,
         new_files: FilesAndLimitsConfig,
         new_py: PythonToolsConfig,
+        new_web: WebSearchConfig,
         return_to_chat: bool,
     ) -> None:
         old_app = self.appearance
         old_py = self.py_cfg
+        old_web = self.web_cfg
         old_sessions = self.files_cfg.sessions_dir.resolve()
         new_sessions = new_files.sessions_dir.resolve()
 
@@ -489,11 +595,11 @@ class MainWindow(QMainWindow):
             return
 
         sessions_changed = old_sessions != new_sessions
-        if sessions_changed and (self.runner.is_running or self._tool_worker is not None):
+        if sessions_changed and self._is_busy():
             QMessageBox.warning(
                 self,
                 "Praca w toku",
-                "Zatrzymaj bieżącą odpowiedź/skrypt przed zmianą folderu sesji.",
+                "Zatrzymaj bieżącą odpowiedź/skrypt/wyszukiwanie przed zmianą folderu sesji.",
             )
             return
 
@@ -501,7 +607,8 @@ class MainWindow(QMainWindow):
         self.appearance = new_app
         self.files_cfg = new_files
         self.py_cfg = new_py
-        self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg)
+        self.web_cfg = new_web
+        self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg, self.web_cfg)
 
         app_instance = QApplication.instance()
         if app_instance is not None:
@@ -520,6 +627,8 @@ class MainWindow(QMainWindow):
             old_py.enabled != new_py.enabled
             or old_py.extra_instruction != new_py.extra_instruction
             or old_py.output_dir.resolve() != new_py.output_dir.resolve()
+            or old_web.enabled != new_web.enabled
+            or old_web.extra_instruction != new_web.extra_instruction
         ):
             self.runner.mark_needs_clear()
 
@@ -553,6 +662,7 @@ class MainWindow(QMainWindow):
             self._load_conversation(self.current_conv)
 
         self._refresh_output_dir_count()
+        self._update_web_toggle_btn()
         self._refresh_tool_panel()
         self.lbl_status.setText("Zapisano wszystkie ustawienia do settings.json")
 
@@ -580,6 +690,9 @@ class MainWindow(QMainWindow):
         self.lbl_title.setText(conv.title)
         self._pending_actions.clear()
         self._fallback_actions.clear()
+        self._web_pending_actions.clear()
+        self._web_sources.clear()
+        self._web_presearch_context = None
         self._refresh_tool_panel()
         self.viewport.clear_messages()
         if not conv.messages:
@@ -591,7 +704,7 @@ class MainWindow(QMainWindow):
     def _on_conv_selected(self, current: QListWidgetItem | None, _prev) -> None:
         if current is None:
             return
-        if self.runner.is_running or self._tool_worker is not None:
+        if self._is_busy():
             self._select_current_in_sidebar()
             return
         cid = current.data(Qt.UserRole)
@@ -611,8 +724,10 @@ class MainWindow(QMainWindow):
         self.conv_list.blockSignals(False)
 
     def _create_new_chat(self) -> None:
-        if self.runner.is_running or self._tool_worker is not None:
-            QMessageBox.information(self, "Praca w toku", "Poczekaj na zakończenie odpowiedzi/skryptu przed zmianą czatu.")
+        if self._is_busy():
+            QMessageBox.information(
+                self, "Praca w toku", "Poczekaj na zakończenie operacji przed zmianą czatu."
+            )
             return
         conv = self.store.create_conversation("Nowy czat")
         self.current_conv = conv
@@ -622,7 +737,7 @@ class MainWindow(QMainWindow):
         self._switch_tab(self._TAB_CHAT)
 
     def _delete_current_chat(self) -> None:
-        if self.runner.is_running or self._tool_worker is not None:
+        if self._is_busy():
             return
         self.store.delete(self.current_conv.id)
         convs = self.store.list_conversations()
@@ -655,20 +770,70 @@ class MainWindow(QMainWindow):
                     break
         return out
 
+    def _on_cancel_requested(self) -> None:
+        if self._web_worker is not None and self._web_presearch_context is not None:
+            self._web_presearch_context = None
+            self._retire_web_worker()
+            self.composer.set_running(False)
+            self.lbl_status.setText("Anulowano wyszukiwanie w internecie")
+            self._refresh_tool_panel()
+            return
+        if self.runner.is_running:
+            self.runner.cancel()
+            return
+        if self._web_worker is not None:
+            self._retire_web_worker()
+            self.lbl_status.setText("Anulowano wyszukiwanie w internecie")
+            self._refresh_tool_panel()
+            return
+        if self._tool_worker is not None:
+            self._tool_worker.stop()
+            self.lbl_status.setText("Zatrzymywanie skryptu Python…")
+
     def _on_send(self, prompt: str, images: list[Path], files: list[Path]) -> None:
         if self._tool_worker is not None:
-            QMessageBox.information(self, "Python pracuje", "Poczekaj na zakończenie wykonywania skryptu lub zatrzymaj go.")
+            QMessageBox.information(
+                self, "Python pracuje", "Poczekaj na zakończenie wykonywania skryptu lub zatrzymaj go."
+            )
             return
+        if self._web_worker is not None:
+            QMessageBox.information(
+                self, "Wyszukiwanie trwa", "Poczekaj na zakończenie wyszukiwania lub kliknij Stop."
+            )
+            return
+
         self._auto_steps_used = 0
+        self._web_auto_steps_used = 0
         self._pending_actions.clear()
         self._fallback_actions.clear()
+        self._web_pending_actions.clear()
+        self._web_sources.clear()
         self._refresh_tool_panel()
+
+        if self.web_cfg.enabled and self.web_cfg.presearch_enabled and prompt.strip():
+            errors = self.runner.validate(self.cfg, images)
+            if errors:
+                QMessageBox.warning(self, "Błąd konfiguracji", "\n\n".join(errors))
+                return
+            self._web_presearch_context = (prompt, images, files)
+            self.composer.set_running(True)
+            self.lbl_status.setText("Wyszukiwanie aktualnych informacji w sieci…")
+            self._start_web_worker([WebAction(kind="search", target=prompt.strip())], mode="presearch")
+            return
+
         self._send_turn(prompt, images, files)
 
-    def _send_turn(self, prompt: str, images: list[Path], files: list[Path]) -> None:
+    def _send_turn(
+        self,
+        prompt: str,
+        images: list[Path],
+        files: list[Path],
+        model_prompt: str | None = None,
+    ) -> None:
         errors = self.runner.validate(self.cfg, images)
         if errors:
             QMessageBox.warning(self, "Błąd konfiguracji", "\n\n".join(errors))
+            self.composer.set_running(False)
             return
 
         history_snapshot = list(self.current_conv.messages)
@@ -698,12 +863,13 @@ class MainWindow(QMainWindow):
             cfg=self.cfg,
             conv_id=self.current_conv.id,
             history=history_snapshot,
-            user_prompt=prompt,
+            user_prompt=model_prompt if model_prompt is not None else prompt,
             image_paths=images,
             extra_files=files,
             files_cfg=self.files_cfg,
             py_cfg=self.py_cfg,
             tool_input_files=tool_inputs,
+            web_cfg=self.web_cfg,
         )
         if not ok:
             self.current_conv.messages.pop()
@@ -730,35 +896,44 @@ class MainWindow(QMainWindow):
             self._switch_tab(self._TAB_LOGS)
             return
 
-        if not self.py_cfg.enabled:
-            return
+        py_actions = parse_tool_actions(final_text) if self.py_cfg.enabled else []
+        web_actions = parse_web_actions(final_text) if self.web_cfg.enabled else []
 
-        actions = parse_tool_actions(final_text)
-        if not actions:
+        if not py_actions and not web_actions:
             self._pending_actions.clear()
-            self._fallback_actions = extract_fallback_python_blocks(final_text)
+            self._web_pending_actions.clear()
+            self._fallback_actions = (
+                extract_fallback_python_blocks(final_text) if self.py_cfg.enabled else []
+            )
             self._refresh_tool_panel()
             return
 
         self._fallback_actions.clear()
+
         py_auto: list[ToolAction] = []
-        manual_queue: list[ToolAction] = []
+        py_manual: list[ToolAction] = []
         saved_now: list[Path] = []
         save_errors: list[str] = []
 
-        for act in actions:
+        for act in py_actions:
             if act.kind == "file" and self.py_cfg.auto_save_files and not is_executable_ext(act.filename):
-                s_ok, target, err = save_direct_file(act, self.py_cfg.output_dir, self.py_cfg.max_file_write_bytes)
+                s_ok, target, err = save_direct_file(
+                    act, self.py_cfg.output_dir, self.py_cfg.max_file_write_bytes
+                )
                 if s_ok and target is not None:
                     saved_now.append(target)
                     self._on_stderr(f"[python-tools] Auto-zapisano plik: {target}\n")
                 else:
                     save_errors.append(err)
                     self._on_stderr(f"[python-tools] BŁĄD auto-zapisu: {err}\n")
-            elif act.kind == "python" and self.py_cfg.auto_run and self._auto_steps_used < self.py_cfg.max_auto_steps:
+            elif (
+                act.kind == "python"
+                and self.py_cfg.auto_run
+                and self._auto_steps_used < self.py_cfg.max_auto_steps
+            ):
                 py_auto.append(act)
             else:
-                manual_queue.append(act)
+                py_manual.append(act)
 
         if saved_now:
             self._merge_generated_files(saved_now)
@@ -766,8 +941,22 @@ class MainWindow(QMainWindow):
         if save_errors:
             self.lbl_status.setText(f"Błąd zapisu pliku: {save_errors[0]}")
 
-        self._pending_actions = manual_queue
-        if py_auto:
+        web_auto: list[WebAction] = []
+        web_manual: list[WebAction] = []
+        if web_actions:
+            if self.web_cfg.auto_run and self._web_auto_steps_used < self.web_cfg.max_auto_steps:
+                web_auto = list(web_actions)
+            else:
+                web_manual = list(web_actions)
+
+        self._pending_actions = py_manual
+        self._web_pending_actions = web_manual
+
+        if web_auto:
+            if py_auto:
+                self._pending_actions.extend(py_auto)
+            self._start_web_worker(web_auto, mode="tool")
+        elif py_auto:
             self._start_tool_worker(py_auto)
         else:
             self._refresh_tool_panel()
@@ -785,7 +974,11 @@ class MainWindow(QMainWindow):
         edit.setFont(QFont(self.appearance.code_font_family, max(9, self.appearance.code_font_size)))
         chunks: list[str] = []
         for idx, act in enumerate(self._pending_actions, start=1):
-            hdr = f"=== #{idx}: PYTHON (python-run) ===" if act.kind == "python" else f"=== #{idx}: PLIK ({act.filename}) ==="
+            hdr = (
+                f"=== #{idx}: PYTHON (python-run) ==="
+                if act.kind == "python"
+                else f"=== #{idx}: PLIK ({act.filename}) ==="
+            )
             chunks.append(f"{hdr}\n{act.content}")
         edit.setPlainText("\n\n".join(chunks))
         lay.addWidget(edit, 1)
@@ -800,14 +993,14 @@ class MainWindow(QMainWindow):
             self._execute_pending_actions()
 
     def _execute_pending_actions(self) -> None:
-        if not self._pending_actions or self._tool_worker is not None:
+        if not self._pending_actions or self._tool_worker is not None or self._web_worker is not None:
             return
         acts = list(self._pending_actions)
         self._pending_actions.clear()
         self._start_tool_worker(acts)
 
     def _execute_fallback_actions(self) -> None:
-        if not self._fallback_actions or self._tool_worker is not None:
+        if not self._fallback_actions or self._tool_worker is not None or self._web_worker is not None:
             return
         acts = [self._fallback_actions[-1]]
         self._fallback_actions.clear()
@@ -838,9 +1031,12 @@ class MainWindow(QMainWindow):
         self._tool_worker.start()
 
     def _on_tool_finished(self, report: ExecutionReport) -> None:
+        worker = self._tool_worker
         worker_conv_id = self._tool_conv_id
         self._tool_worker = None
         self._tool_conv_id = None
+        if worker is not None:
+            worker.deleteLater()
 
         if report.saved_files:
             self._merge_generated_files(report.saved_files)
@@ -856,12 +1052,145 @@ class MainWindow(QMainWindow):
             and self.py_cfg.auto_feedback
             and worker_conv_id == self.current_conv.id
             and not self.runner.is_running
+            and self._web_worker is None
             and self._auto_steps_used < self.py_cfg.max_auto_steps
             and (not report.ok or report.saved_files or report.stdout.strip())
         ):
             self._auto_steps_used += 1
             fb = format_feedback_prompt(report, self.py_cfg.max_stdout_chars)
             self._send_turn(fb, [], [])
+
+    def _preview_web_actions(self) -> None:
+        if not self._web_pending_actions:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Podgląd zapytań internetowych")
+        dlg.resize(620, 320)
+        lay = QVBoxLayout(dlg)
+
+        edit = QPlainTextEdit()
+        edit.setReadOnly(True)
+        lines = [
+            f"#{idx}  {a.kind.upper()}: {a.target}"
+            for idx, a in enumerate(self._web_pending_actions, start=1)
+        ]
+        edit.setPlainText("\n".join(lines))
+        lay.addWidget(edit, 1)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        run_btn = btns.addButton("Szukaj teraz", QDialogButtonBox.AcceptRole)
+        run_btn.clicked.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+
+        if dlg.exec_() == QDialog.Accepted:
+            self._execute_web_pending_actions()
+
+    def _execute_web_pending_actions(self) -> None:
+        if not self._web_pending_actions or self._web_worker is not None or self._tool_worker is not None:
+            return
+        acts = list(self._web_pending_actions)
+        self._web_pending_actions.clear()
+        self._start_web_worker(acts, mode="tool")
+
+    def _cancel_or_dismiss_web(self) -> None:
+        if self._web_worker is not None:
+            self._web_presearch_context = None
+            self._retire_web_worker()
+            self.composer.set_running(False)
+            self.lbl_status.setText("Anulowano wyszukiwanie w internecie")
+            self._refresh_tool_panel()
+            return
+        self._web_pending_actions.clear()
+        self._refresh_tool_panel()
+
+    def _retire_web_worker(self) -> None:
+        worker = self._web_worker
+        if worker is None:
+            return
+        self._web_worker = None
+        self._web_conv_id = None
+        worker.stop()
+        try:
+            worker.log_line.disconnect()
+        except Exception:
+            pass
+        try:
+            worker.finished_report.disconnect()
+        except Exception:
+            pass
+        self._retired_web_workers.append(worker)
+        worker.finished.connect(lambda w=worker: self._cleanup_retired_worker(w))
+
+    def _cleanup_retired_worker(self, worker: QThread) -> None:
+        if worker in self._retired_web_workers:
+            self._retired_web_workers.remove(worker)
+        worker.deleteLater()
+
+    def _start_web_worker(self, actions: list[WebAction], mode: str) -> None:
+        self._web_conv_id = self.current_conv.id
+        worker = WebSearchWorker(actions=actions, web_cfg=self.web_cfg, mode=mode, parent=self)
+        self._web_worker = worker
+        worker.log_line.connect(self._on_stderr)
+        worker.finished_report.connect(self._on_web_finished)
+        self.lbl_status.setText("Szukanie w internecie…")
+        self._refresh_tool_panel()
+        worker.start()
+
+    def _on_web_finished(self, report: WebReport) -> None:
+        if self.sender() is not self._web_worker:
+            return
+        worker = self._web_worker
+        worker_conv_id = self._web_conv_id
+        presearch_ctx = self._web_presearch_context
+
+        self._web_worker = None
+        self._web_conv_id = None
+        self._web_presearch_context = None
+        if worker is not None:
+            worker.deleteLater()
+
+        if self._shutting_down:
+            return
+
+        if report.results:
+            self._web_sources = [(r.title or r.url, r.url) for r in report.results if r.url][:8]
+        self.lbl_status.setText(report.summary)
+        self._refresh_tool_panel()
+
+        if report.mode == "presearch" and presearch_ctx is not None:
+            orig_prompt, images, files = presearch_ctx
+            if report.results:
+                model_prompt = f"{report.formatted_for_model}\n\nPytanie użytkownika:\n{orig_prompt}"
+            else:
+                model_prompt = (
+                    f"[Wyszukiwanie w sieci nie zwróciło wyników: {report.summary}]\n\n"
+                    f"Pytanie użytkownika:\n{orig_prompt}"
+                )
+            self._send_turn(orig_prompt, images, files, model_prompt=model_prompt)
+            return
+
+        if (
+            self.web_cfg.enabled
+            and self.web_cfg.auto_feedback
+            and worker_conv_id == self.current_conv.id
+            and not self.runner.is_running
+            and self._tool_worker is None
+            and self._web_auto_steps_used < self.web_cfg.max_auto_steps
+        ):
+            self._web_auto_steps_used += 1
+            self._send_turn(
+                f"[Internet: {report.summary}]",
+                [],
+                [],
+                model_prompt=report.formatted_for_model,
+            )
+        else:
+            self.composer.set_running(False)
+
+    def _clear_web_sources(self) -> None:
+        self._web_sources.clear()
+        self._refresh_tool_panel()
 
     def _merge_generated_files(self, new_files: list[Path]) -> None:
         seen: set[Path] = set()
@@ -893,19 +1222,29 @@ class MainWindow(QMainWindow):
         self.btn_open_outputs.setText(f"📂 Pliki ({count})")
 
     def _refresh_tool_panel(self) -> None:
-        worker_running = self._tool_worker is not None
-        has_pending = bool(self._pending_actions)
-        has_fallback = bool(self._fallback_actions) and not has_pending and not worker_running
+        py_running = self._tool_worker is not None
+        has_py_pending = bool(self._pending_actions)
+        web_running = self._web_worker is not None
+        has_web_pending = bool(self._web_pending_actions)
+        has_fallback = (
+            bool(self._fallback_actions)
+            and not has_py_pending
+            and not has_web_pending
+            and not py_running
+            and not web_running
+        )
+        has_web_sources = bool(self._web_sources)
         self._generated_files = [p for p in self._generated_files if p.is_file()]
         has_files = bool(self._generated_files)
 
-        self._pending_row.setVisible(worker_running or has_pending)
-        if worker_running:
+
+        self._pending_row.setVisible(py_running or has_py_pending)
+        if py_running:
             self.lbl_pending.setText("Wykonywanie skryptu Python / zapis plików…")
             self.btn_preview_tools.setVisible(False)
             self.btn_run_tools.setVisible(False)
             self.btn_cancel_tools.setText("Zatrzymaj")
-        elif has_pending:
+        elif has_py_pending:
             n_py = sum(1 for a in self._pending_actions if a.kind == "python")
             file_names = [a.filename for a in self._pending_actions if a.kind == "file"]
             desc: list[str] = []
@@ -918,8 +1257,43 @@ class MainWindow(QMainWindow):
             self.btn_run_tools.setVisible(True)
             self.btn_cancel_tools.setText("Odrzuć")
 
+        self._web_pending_row.setVisible(web_running or has_web_pending)
+        if web_running:
+            self.lbl_web_pending.setText("Wyszukiwanie / pobieranie stron z internetu…")
+            self.btn_preview_web.setVisible(False)
+            self.btn_run_web.setVisible(False)
+            self.btn_cancel_web.setText("Anuluj")
+        elif has_web_pending:
+            items_desc = [
+                f"{a.kind}:{a.target[:36] + '…' if len(a.target) > 36 else a.target}"
+                for a in self._web_pending_actions[:3]
+            ]
+            self.lbl_web_pending.setText(f"Model chce sprawdzić w sieci: {', '.join(items_desc)}")
+            self.btn_preview_web.setVisible(True)
+            self.btn_run_web.setVisible(True)
+            self.btn_cancel_web.setText("Odrzuć")
+
         self._fallback_row.setVisible(has_fallback)
+        self._web_sources_row.setVisible(has_web_sources)
         self._files_row.setVisible(has_files)
+
+        while self._web_sources_inner_lay.count():
+            item = self._web_sources_inner_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        for title, url in self._web_sources:
+            short = (title[:31] + "…") if len(title) > 34 else title
+            btn_src = QPushButton(f"🔗 {short}")
+            btn_src.setObjectName("GhostBtn")
+            btn_src.setCursor(Qt.PointingHandCursor)
+            btn_src.setToolTip(f"{title}\n{url}")
+            btn_src.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+            self._web_sources_inner_lay.addWidget(btn_src)
+
+        if has_web_sources:
+            self._web_sources_inner_lay.addStretch()
 
         while self._files_inner_lay.count():
             item = self._files_inner_lay.takeAt(0)
@@ -938,7 +1312,9 @@ class MainWindow(QMainWindow):
             btn_open = QPushButton(label)
             btn_open.setCursor(Qt.PointingHandCursor)
             btn_open.setToolTip(f"Otwórz: {fp}")
-            btn_open.clicked.connect(lambda _=False, p=fp: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))))
+            btn_open.clicked.connect(
+                lambda _=False, p=fp: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+            )
 
             btn_reveal = QPushButton("📂")
             btn_reveal.setObjectName("GhostBtn")
@@ -962,7 +1338,15 @@ class MainWindow(QMainWindow):
         if has_files:
             self._files_inner_lay.addStretch()
 
-        self.tool_panel.setVisible(worker_running or has_pending or has_fallback or has_files)
+        self.tool_panel.setVisible(
+            py_running
+            or has_py_pending
+            or web_running
+            or has_web_pending
+            or has_fallback
+            or has_web_sources
+            or has_files
+        )
 
     def _open_outputs_folder(self) -> None:
         out = self.py_cfg.output_dir
@@ -999,7 +1383,17 @@ class MainWindow(QMainWindow):
         if self._tool_worker is not None:
             self._tool_worker.stop()
             self._tool_worker.wait(2000)
+
+        for w in [self._web_worker, *self._retired_web_workers]:
+            if w is None:
+                continue
+            if hasattr(w, "stop"):
+                w.stop()
+            if w.isRunning() and not w.wait(1500):
+                w.terminate()
+                w.wait(500)
+
         self._sync_window_metrics_to_appearance()
-        self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg)
+        self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg, self.web_cfg)
         self.runner.shutdown()
         super().closeEvent(event)

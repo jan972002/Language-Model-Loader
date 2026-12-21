@@ -436,7 +436,6 @@ QPlainTextEdit#TextCardEditor {{
     selection-color: #ffffff;
 }}
 
-/* Miniatury zdjęć */
 QLabel#ThumbLabel {{
     background-color: {p['bg_code']};
     border: 1px solid {p['border_strong']};
@@ -444,7 +443,6 @@ QLabel#ThumbLabel {{
     padding: 2px;
 }}
 
-/* Composer */
 QFrame#ComposerBox {{
     background-color: {p['bg_input']};
     border: 1px solid {p['border_strong']};
@@ -474,7 +472,6 @@ QFrame#AttachmentChip {{
     border-radius: 10px;
 }}
 
-/* Przyciski */
 QPushButton {{
     background-color: {p['bg_surface_alt']};
     color: {p['fg_primary']};
@@ -612,7 +609,6 @@ QPushButton#ChipRemoveBtn:hover {{
     color: #ef4444;
 }}
 
-/* Logi */
 QPlainTextEdit#LogBox {{
     background-color: {p['bg_log']};
     color: {p['fg_log']};
@@ -623,7 +619,6 @@ QPlainTextEdit#LogBox {{
     padding: 8px;
 }}
 
-/* Zakładki w Ustawieniach */
 QTabWidget#SettingsTabs::pane {{
     border: 1px solid {p['border']};
     border-radius: 12px;
@@ -651,7 +646,6 @@ QTabBar::tab:selected {{
     border-color: {p['border_strong']};
 }}
 
-/* GroupBox i formularze */
 QGroupBox {{
     background-color: {p['bg_surface']};
     border: 1px solid {p['border']};
@@ -720,7 +714,6 @@ QSlider::handle:horizontal {{
     border-radius: 8px;
 }}
 
-/* Splittery i paski przewijania */
 QSplitter::handle {{
     background-color: {p['border']};
 }}

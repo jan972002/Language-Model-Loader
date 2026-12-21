@@ -40,11 +40,13 @@ from .config import (
     PythonToolsConfig,
     SETTINGS_FILE,
     SettingsManager,
+    WebSearchConfig,
     normalize_exts,
 )
 from .python_tools import probe_python_env
 from .storage import ChatMessage
 from .theme import ACCENT_LABELS, THEME_LABELS
+from .web_search import WebAction, WebReport, WebSearchWorker
 from .widgets import MessageBubble
 
 _SAMPLE_PREVIEW_MD = (
@@ -58,12 +60,17 @@ _SAMPLE_PREVIEW_MD = (
     "2.  **Bloki kodu** — zawsze z przyciskiem **Kopiuj**."
 )
 
+_WEB_PROVIDER_LABELS: list[tuple[str, str]] = [
+    ("auto", "Auto (DuckDuckGo → Wikipedia)"),
+    ("duckduckgo", "DuckDuckGo (HTML / Lite)"),
+    ("wikipedia", "Wikipedia API"),
+    ("searxng", "Własny serwer SearXNG (JSON)"),
+]
+
 
 class SettingsPage(QFrame):
-    """Pełny panel wszystkich ustawień aplikacji."""
 
-    # cfg, app, files_cfg, py_cfg, return_to_chat
-    settings_applied = pyqtSignal(object, object, object, object, bool)
+    settings_applied = pyqtSignal(object, object, object, object, object, bool)
 
     def __init__(
         self,
@@ -71,6 +78,7 @@ class SettingsPage(QFrame):
         appearance: AppearanceSettings,
         files_cfg: FilesAndLimitsConfig,
         py_cfg: PythonToolsConfig,
+        web_cfg: WebSearchConfig,
         settings_path: Path = SETTINGS_FILE,
         get_window_metrics: Callable[[], tuple[int, int, bool, int, bool]] | None = None,
         parent: QWidget | None = None,
@@ -81,8 +89,10 @@ class SettingsPage(QFrame):
         self._base_app = appearance
         self._base_files = files_cfg
         self._base_py = py_cfg
+        self._base_web = web_cfg
         self._settings_path = settings_path
         self._get_window_metrics = get_window_metrics
+        self._test_web_worker: WebSearchWorker | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -95,8 +105,8 @@ class SettingsPage(QFrame):
         title = QLabel("Ustawienia aplikacji (wszystkie opcje konfiguracji)")
         title.setObjectName("HeaderTitle")
         hint = QLabel(
-            "Wszystkie parametry modelu, wyglądu, okna, ekstraktorów plików, środowiska Pythona i ścieżek "
-            "zapisują się w settings.json."
+            "Wszystkie parametry modelu, wyglądu, okna, ekstraktorów plików, środowiska Pythona, "
+            "internetu i ścieżek zapisują się w settings.json."
         )
         hint.setObjectName("SectionHint")
         hint.setWordWrap(True)
@@ -109,6 +119,7 @@ class SettingsPage(QFrame):
         self.tabs.addTab(self._wrap_scroll(self._build_appearance_tab()), "Wygląd i okno")
         self.tabs.addTab(self._wrap_scroll(self._build_files_tab()), "Pliki, obrazy i limity")
         self.tabs.addTab(self._wrap_scroll(self._build_python_tab()), "Python i wyjście")
+        self.tabs.addTab(self._wrap_scroll(self._build_web_tab()), "Internet")
         self.tabs.addTab(self._wrap_scroll(self._build_paths_tab()), "Ścieżki i CLI")
         body.addWidget(self.tabs, 1)
 
@@ -139,12 +150,18 @@ class SettingsPage(QFrame):
 
         self.btn_defaults.clicked.connect(self._restore_defaults)
         self.btn_revert.clicked.connect(
-            lambda: self.load_settings(self._base_cfg, self._base_app, self._base_files, self._base_py)
+            lambda: self.load_settings(
+                self._base_cfg,
+                self._base_app,
+                self._base_files,
+                self._base_py,
+                self._base_web,
+            )
         )
         self.btn_apply.clicked.connect(lambda: self._emit_apply(return_to_chat=False))
         self.btn_save_close.clicked.connect(lambda: self._emit_apply(return_to_chat=True))
 
-        self.load_settings(cfg, appearance, files_cfg, py_cfg)
+        self.load_settings(cfg, appearance, files_cfg, py_cfg, web_cfg)
 
     @staticmethod
     def _wrap_scroll(widget: QWidget) -> QScrollArea:
@@ -598,6 +615,123 @@ class SettingsPage(QFrame):
         lay.addStretch()
         return w
 
+    def _build_web_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(16, 12, 16, 16)
+        lay.setSpacing(12)
+
+        grp_src = QGroupBox("Wyszukiwarka i źródła")
+        form_s = QFormLayout(grp_src)
+        form_s.setSpacing(10)
+
+        self.chk_web_enabled = QCheckBox(
+            "Włącz wyszukiwanie w internecie (bloki ```web-search i ```web-fetch)"
+        )
+
+        self.combo_web_provider = QComboBox()
+        for key, label in _WEB_PROVIDER_LABELS:
+            self.combo_web_provider.addItem(label, key)
+
+        self.ed_web_region = QLineEdit()
+        self.ed_web_region.setPlaceholderText("np. pl-pl, en-us (puste = domyślne)")
+
+        self.ed_web_searxng = QLineEdit()
+        self.ed_web_searxng.setPlaceholderText("np. http://127.0.0.1:8080 (tylko dla SearXNG)")
+
+        test_row = QWidget()
+        t_lay = QHBoxLayout(test_row)
+        t_lay.setContentsMargins(0, 0, 0, 0)
+        t_lay.setSpacing(8)
+        self.btn_test_web = QPushButton("Testuj wyszukiwanie")
+        self.btn_test_web.setCursor(Qt.PointingHandCursor)
+        self.btn_test_web.clicked.connect(self._test_web_search)
+        lbl_test_hint = QLabel("Sprawdza połączenie z wybranym dostawcą (zapytanie testowe).")
+        lbl_test_hint.setObjectName("SectionHint")
+        t_lay.addWidget(self.btn_test_web)
+        t_lay.addWidget(lbl_test_hint, 1)
+
+        form_s.addRow("", self.chk_web_enabled)
+        form_s.addRow("Dostawca:", self.combo_web_provider)
+        form_s.addRow("Region / język:", self.ed_web_region)
+        form_s.addRow("URL SearXNG:", self.ed_web_searxng)
+        form_s.addRow("", test_row)
+        lay.addWidget(grp_src)
+
+        grp_auto = QGroupBox("Zachowanie i automatyzacja")
+        form_a = QFormLayout(grp_auto)
+        form_a.setSpacing(10)
+
+        self.chk_web_auto_run = QCheckBox(
+            "Automatycznie uruchamiaj ```web-search i ```web-fetch zwrócone przez model"
+        )
+        self.chk_web_auto_feedback = QCheckBox(
+            "Automatycznie odsyłaj znalezione wyniki z powrotem do modelu"
+        )
+        self.chk_web_presearch = QCheckBox(
+            "Tryb Pre-search: wyszukuj w internecie PRZED każdym pytaniem (możesz przełączać też w czacie)"
+        )
+        self.spin_web_max_steps = QSpinBox()
+        self.spin_web_max_steps.setRange(1, 10)
+
+        form_a.addRow("", self.chk_web_auto_run)
+        form_a.addRow("", self.chk_web_auto_feedback)
+        form_a.addRow("", self.chk_web_presearch)
+        form_a.addRow("Max automatycznych kroków sieciowych:", self.spin_web_max_steps)
+        lay.addWidget(grp_auto)
+
+        grp_lim = QGroupBox("Limity pobierania i kontekstu")
+        form_l = QFormLayout(grp_lim)
+        form_l.setSpacing(10)
+
+        self.spin_web_max_results = QSpinBox()
+        self.spin_web_max_results.setRange(1, 15)
+
+        self.spin_web_fetch_top = QSpinBox()
+        self.spin_web_fetch_top.setRange(0, 5)
+        self.spin_web_fetch_top.setSpecialValueText("0 (tylko tytuły i opisy)")
+
+        self.spin_web_timeout = QSpinBox()
+        self.spin_web_timeout.setRange(3, 60)
+        self.spin_web_timeout.setSuffix(" s")
+
+        self.spin_web_max_fetch_bytes = QSpinBox()
+        self.spin_web_max_fetch_bytes.setRange(10_000, 20_000_000)
+        self.spin_web_max_fetch_bytes.setSingleStep(100_000)
+        self.spin_web_max_fetch_bytes.setSuffix(" B")
+
+        self.spin_web_max_page_chars = QSpinBox()
+        self.spin_web_max_page_chars.setRange(300, 50_000)
+        self.spin_web_max_page_chars.setSingleStep(500)
+        self.spin_web_max_page_chars.setSuffix(" zn.")
+
+        self.spin_web_max_total_chars = QSpinBox()
+        self.spin_web_max_total_chars.setRange(500, 50_000)
+        self.spin_web_max_total_chars.setSingleStep(500)
+        self.spin_web_max_total_chars.setSuffix(" zn.")
+
+        form_l.addRow("Max wyników wyszukiwania:", self.spin_web_max_results)
+        form_l.addRow("Pobieraj treść pierwszych N stron:", self.spin_web_fetch_top)
+        form_l.addRow("Timeout HTTP:", self.spin_web_timeout)
+        form_l.addRow("Max rozmiar odpowiedzi HTTP:", self.spin_web_max_fetch_bytes)
+        form_l.addRow("Max znaków z jednej strony:", self.spin_web_max_page_chars)
+        form_l.addRow("Max łączna długość wyników dla modelu:", self.spin_web_max_total_chars)
+        lay.addWidget(grp_lim)
+
+        grp_instr = QGroupBox("Dodatkowe wskazówki dla trybu Internet (opcjonalne)")
+        i_lay = QVBoxLayout(grp_instr)
+        self.ed_web_extra_instr = QPlainTextEdit()
+        self.ed_web_extra_instr.setObjectName("SysPromptEdit")
+        self.ed_web_extra_instr.setFixedHeight(80)
+        self.ed_web_extra_instr.setPlaceholderText(
+            "np. Przy pytaniach o ceny i pogodę zawsze sprawdzaj Polskę."
+        )
+        i_lay.addWidget(self.ed_web_extra_instr)
+        lay.addWidget(grp_instr)
+
+        lay.addStretch()
+        return w
+
     def _build_paths_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
@@ -778,6 +912,65 @@ class SettingsPage(QFrame):
         exe = Path(self.ed_py_exe.text().strip() or str(DEFAULT_PYTHON_EXE))
         QMessageBox.information(self, "Środowisko Python", probe_python_env(exe))
 
+    def _collect_web_cfg(self) -> WebSearchConfig:
+        return WebSearchConfig(
+            enabled=self.chk_web_enabled.isChecked(),
+            provider=str(self.combo_web_provider.currentData() or "auto"),
+            auto_run=self.chk_web_auto_run.isChecked(),
+            auto_feedback=self.chk_web_auto_feedback.isChecked(),
+            presearch_enabled=self.chk_web_presearch.isChecked(),
+            max_auto_steps=self.spin_web_max_steps.value(),
+            region=self.ed_web_region.text().strip(),
+            max_results=self.spin_web_max_results.value(),
+            fetch_top_pages=self.spin_web_fetch_top.value(),
+            timeout_sec=self.spin_web_timeout.value(),
+            max_fetch_bytes=self.spin_web_max_fetch_bytes.value(),
+            max_page_chars=self.spin_web_max_page_chars.value(),
+            max_total_chars=self.spin_web_max_total_chars.value(),
+            searxng_url=self.ed_web_searxng.text().strip(),
+            extra_instruction=self.ed_web_extra_instr.toPlainText().strip(),
+        )
+
+    def _test_web_search(self) -> None:
+        if self._test_web_worker is not None:
+            return
+        test_cfg = self._collect_web_cfg()
+        if test_cfg.provider == "searxng" and not test_cfg.searxng_url:
+            QMessageBox.warning(self, "Test wyszukiwania", "Podaj adres URL serwera SearXNG.")
+            return
+        test_cfg.fetch_top_pages = 0
+        test_cfg.max_results = min(test_cfg.max_results, 3)
+        test_cfg.timeout_sec = min(test_cfg.timeout_sec, 10)
+
+        self.btn_test_web.setEnabled(False)
+        self.btn_test_web.setText("Sprawdzanie…")
+        worker = WebSearchWorker(
+            actions=[WebAction(kind="search", target="Python")],
+            web_cfg=test_cfg,
+            mode="tool",
+            parent=self,
+        )
+        self._test_web_worker = worker
+        worker.finished_report.connect(self._on_test_web_done)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_test_web_done(self, report: WebReport) -> None:
+        self._test_web_worker = None
+        self.btn_test_web.setEnabled(True)
+        self.btn_test_web.setText("Testuj wyszukiwanie")
+
+        lines = [report.summary]
+        for idx, r in enumerate(report.results[:3], start=1):
+            lines.append(f"{idx}. {r.title}\n   {r.url}")
+        if report.errors:
+            lines.append("\nUwagi / błędy:\n" + "\n".join(report.errors[:3]))
+
+        if report.results:
+            QMessageBox.information(self, "Test wyszukiwania — OK", "\n".join(lines))
+        else:
+            QMessageBox.warning(self, "Test wyszukiwania — brak wyników", "\n".join(lines))
+
     def _clean_temp_media(self) -> None:
         target = Path(self.ed_temp_dir.text().strip() or str(DEFAULT_TEMP_MEDIA_DIR))
         if not target.is_dir():
@@ -816,8 +1009,10 @@ class SettingsPage(QFrame):
         if not chosen:
             return
         try:
-            cfg, app, fcfg, py_cfg = self.collect_settings()
-            SettingsManager(self._settings_path).export_to(Path(chosen), cfg, app, fcfg, py_cfg)
+            cfg, app, fcfg, py_cfg, web_cfg = self.collect_settings()
+            SettingsManager(self._settings_path).export_to(
+                Path(chosen), cfg, app, fcfg, py_cfg, web_cfg
+            )
             QMessageBox.information(self, "Eksport", f"Zapisano kopię ustawień do:\n{chosen}")
         except Exception as exc:
             QMessageBox.warning(self, "Błąd eksportu", str(exc))
@@ -832,8 +1027,8 @@ class SettingsPage(QFrame):
         if not chosen:
             return
         try:
-            cfg, app, fcfg, py_cfg = SettingsManager.import_from(Path(chosen))
-            self.load_settings(cfg, app, fcfg, py_cfg)
+            cfg, app, fcfg, py_cfg, web_cfg = SettingsManager.import_from(Path(chosen))
+            self.load_settings(cfg, app, fcfg, py_cfg, web_cfg)
             QMessageBox.information(
                 self,
                 "Import",
@@ -848,13 +1043,14 @@ class SettingsPage(QFrame):
         appearance: AppearanceSettings,
         files_cfg: FilesAndLimitsConfig,
         py_cfg: PythonToolsConfig,
+        web_cfg: WebSearchConfig,
     ) -> None:
         self._base_cfg = cfg
         self._base_app = appearance
         self._base_files = files_cfg
         self._base_py = py_cfg
+        self._base_web = web_cfg
 
-        # Model i parametry
         self.spin_max_tokens.setValue(cfg.max_tokens)
         self.spin_ctx.setValue(cfg.ctx_size)
         self.spin_ngl.setValue(cfg.ngl)
@@ -871,7 +1067,6 @@ class SettingsPage(QFrame):
         self._toggle_sampling_fields(cfg.use_sampling_overrides)
         self.ed_sys_prompt.setPlainText(cfg.system_prompt)
 
-        # Wygląd i okno
         idx_t = self.combo_theme.findData(appearance.theme_name)
         self.combo_theme.setCurrentIndex(idx_t if idx_t >= 0 else 0)
         idx_a = self.combo_accent.findData(appearance.accent_name)
@@ -897,7 +1092,6 @@ class SettingsPage(QFrame):
         self.spin_win_h.setValue(max(520, appearance.window_height))
         self.chk_win_max.setChecked(appearance.window_maximized)
 
-        # Pliki, obrazy i limity
         self.spin_img_side.setValue(files_cfg.max_image_side_px)
         self.spin_pdf_render_pages.setValue(files_cfg.pdf_max_render_pages)
         self.spin_pdf_text_pages.setValue(files_cfg.pdf_max_text_pages)
@@ -916,7 +1110,6 @@ class SettingsPage(QFrame):
         self.ed_img_exts.setText(", ".join(files_cfg.supported_image_exts))
         self.ed_text_exts.setPlainText(", ".join(files_cfg.supported_text_exts))
 
-        # Python i wyjście
         self.chk_py_enabled.setChecked(py_cfg.enabled)
         self.ed_py_exe.setText(str(py_cfg.python_exe))
         self.ed_py_output_dir.setText(str(py_cfg.output_dir))
@@ -930,7 +1123,23 @@ class SettingsPage(QFrame):
         self.spin_py_max_file_bytes.setValue(py_cfg.max_file_write_bytes)
         self.ed_py_extra_instr.setPlainText(py_cfg.extra_instruction)
 
-        # Ścieżki i CLI
+        self.chk_web_enabled.setChecked(web_cfg.enabled)
+        idx_p = self.combo_web_provider.findData(web_cfg.provider)
+        self.combo_web_provider.setCurrentIndex(idx_p if idx_p >= 0 else 0)
+        self.ed_web_region.setText(web_cfg.region)
+        self.ed_web_searxng.setText(web_cfg.searxng_url)
+        self.chk_web_auto_run.setChecked(web_cfg.auto_run)
+        self.chk_web_auto_feedback.setChecked(web_cfg.auto_feedback)
+        self.chk_web_presearch.setChecked(web_cfg.presearch_enabled)
+        self.spin_web_max_steps.setValue(web_cfg.max_auto_steps)
+        self.spin_web_max_results.setValue(web_cfg.max_results)
+        self.spin_web_fetch_top.setValue(web_cfg.fetch_top_pages)
+        self.spin_web_timeout.setValue(web_cfg.timeout_sec)
+        self.spin_web_max_fetch_bytes.setValue(web_cfg.max_fetch_bytes)
+        self.spin_web_max_page_chars.setValue(web_cfg.max_page_chars)
+        self.spin_web_max_total_chars.setValue(web_cfg.max_total_chars)
+        self.ed_web_extra_instr.setPlainText(web_cfg.extra_instruction)
+
         self.ed_cli.setText(str(cfg.cli_path))
         self.ed_model.setText(str(cfg.model_path))
         self.ed_mmproj.setText(str(cfg.mmproj_path))
@@ -943,7 +1152,13 @@ class SettingsPage(QFrame):
 
     def collect_settings(
         self,
-    ) -> tuple[InferenceConfig, AppearanceSettings, FilesAndLimitsConfig, PythonToolsConfig]:
+    ) -> tuple[
+        InferenceConfig,
+        AppearanceSettings,
+        FilesAndLimitsConfig,
+        PythonToolsConfig,
+        WebSearchConfig,
+    ]:
         cfg = InferenceConfig(
             cli_path=Path(self.ed_cli.text().strip()),
             model_path=Path(self.ed_model.text().strip()),
@@ -1024,13 +1239,14 @@ class SettingsPage(QFrame):
             max_file_write_bytes=self.spin_py_max_file_bytes.value(),
             extra_instruction=self.ed_py_extra_instr.toPlainText().strip(),
         )
-        return cfg, app, files_cfg, py_cfg
+        web_cfg = self._collect_web_cfg()
+        return cfg, app, files_cfg, py_cfg, web_cfg
 
     def update_preview(self, appearance: AppearanceSettings) -> None:
         self._preview_bubble.apply_appearance(appearance)
 
     def _emit_apply(self, return_to_chat: bool) -> None:
-        cfg, app, fcfg, py_cfg = self.collect_settings()
+        cfg, app, fcfg, py_cfg, web_cfg = self.collect_settings()
         if cfg.extra_args:
             try:
                 shlex.split(cfg.extra_args)
@@ -1041,9 +1257,10 @@ class SettingsPage(QFrame):
         self._base_app = app
         self._base_files = fcfg
         self._base_py = py_cfg
+        self._base_web = web_cfg
         self.ed_img_exts.setText(", ".join(fcfg.supported_image_exts))
         self.ed_text_exts.setPlainText(", ".join(fcfg.supported_text_exts))
-        self.settings_applied.emit(cfg, app, fcfg, py_cfg, return_to_chat)
+        self.settings_applied.emit(cfg, app, fcfg, py_cfg, web_cfg, return_to_chat)
 
     def _restore_defaults(self) -> None:
         ans = QMessageBox.question(
@@ -1060,4 +1277,5 @@ class SettingsPage(QFrame):
             AppearanceSettings(),
             FilesAndLimitsConfig(),
             PythonToolsConfig(),
+            WebSearchConfig(),
         )

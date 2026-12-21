@@ -1,0 +1,3 @@
+For app to work propperly, you need to add:
+- bin folder with llama.cpp binaries
+- model folder with propper model for text and image worker

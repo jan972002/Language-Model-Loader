@@ -9,7 +9,7 @@ from .config import SESSIONS_DIR
 
 @dataclass
 class ChatMessage:
-    role: str  # "user" | "assistant" | "system"
+    role: str
     text: str
     images: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)

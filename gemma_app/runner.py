@@ -55,7 +55,6 @@ def _convert_with_qt(src: Path, dst: Path, max_side: int) -> bool:
 
 
 def _prepare_image_for_cli(src: Path, files_cfg: FilesAndLimitsConfig) -> Path:
-    """Konwertuje obraz do standardowego RGB .png zgodnie z ustawieniami GUI."""
     files_cfg.temp_media_dir.mkdir(parents=True, exist_ok=True)
     max_side = max(64, files_cfg.max_image_side_px)
     st = src.stat()
@@ -116,12 +115,11 @@ def _truncate_text(text: str, max_chars: int, label: str) -> tuple[str, bool]:
 
 
 class LlamaProcessRunner(QObject):
-    """Stały proces llama-mtmd-cli.exe w trybie czatu (stdin/stdout przez QProcess)."""
 
     assistant_text_updated = pyqtSignal(str)
     stderr_chunk = pyqtSignal(str)
     status_changed = pyqtSignal(str)
-    turn_finished = pyqtSignal(str, bool, str)  # text, ok, status_label
+    turn_finished = pyqtSignal(str, bool, str)
     validation_failed = pyqtSignal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:

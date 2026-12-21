@@ -51,7 +51,8 @@ DEFAULT_TEXT_EXTS: tuple[str, ...] = (
     ".parquet", ".feather",
 )
 
-# Stałe zgodności dla importów z innych modułów (np. storage.py / widgets.py)
+WEB_PROVIDERS: tuple[str, ...] = ("auto", "duckduckgo", "wikipedia", "searxng")
+
 SESSIONS_DIR = DEFAULT_SESSIONS_DIR
 TEMP_MEDIA_DIR = DEFAULT_TEMP_MEDIA_DIR
 SUPPORTED_IMAGE_EXTS = set(DEFAULT_IMAGE_EXTS)
@@ -172,8 +173,8 @@ class AppearanceSettings:
 class FilesAndLimitsConfig:
     sessions_dir: Path = DEFAULT_SESSIONS_DIR
     temp_media_dir: Path = DEFAULT_TEMP_MEDIA_DIR
-    supported_image_exts: list[str] = None  # type: ignore[assignment]
-    supported_text_exts: list[str] = None   # type: ignore[assignment]
+    supported_image_exts: list[str] = None
+    supported_text_exts: list[str] = None
     max_image_side_px: int = 1280
     pdf_max_render_pages: int = 3
     pdf_max_text_pages: int = 50
@@ -273,19 +274,68 @@ class PythonToolsConfig:
         return cls(**cleaned)
 
 
+@dataclass
+class WebSearchConfig:
+    enabled: bool = True
+    provider: str = "auto"
+    auto_run: bool = True
+    auto_feedback: bool = True
+    presearch_enabled: bool = False
+    max_auto_steps: int = 2
+    region: str = "pl-pl"
+    max_results: int = 5
+    fetch_top_pages: int = 1
+    timeout_sec: int = 12
+    max_fetch_bytes: int = 2_000_000
+    max_page_chars: int = 3500
+    max_total_chars: int = 8000
+    searxng_url: str = ""
+    extra_instruction: str = ""
+
+    def __post_init__(self) -> None:
+        prov = str(self.provider or "auto").strip().lower()
+        self.provider = prov if prov in WEB_PROVIDERS else "auto"
+        self.region = str(self.region or "").strip()
+        self.searxng_url = str(self.searxng_url or "").strip()
+        self.extra_instruction = str(self.extra_instruction or "").strip()
+        self.max_auto_steps = max(1, min(10, int(self.max_auto_steps)))
+        self.max_results = max(1, min(15, int(self.max_results)))
+        self.fetch_top_pages = max(0, min(5, int(self.fetch_top_pages)))
+        self.timeout_sec = max(3, min(60, int(self.timeout_sec)))
+        self.max_fetch_bytes = max(10_000, int(self.max_fetch_bytes))
+        self.max_page_chars = max(300, int(self.max_page_chars))
+        self.max_total_chars = max(500, int(self.max_total_chars))
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "WebSearchConfig":
+        allowed = {f.name for f in fields(cls)}
+        cleaned = {k: v for k, v in raw.items() if k in allowed}
+        return cls(**cleaned)
+
+
 class SettingsManager:
     def __init__(self, path: Path = SETTINGS_FILE) -> None:
         self.path = path
 
     def load(
         self,
-    ) -> tuple[InferenceConfig, AppearanceSettings, FilesAndLimitsConfig, PythonToolsConfig]:
+    ) -> tuple[
+        InferenceConfig,
+        AppearanceSettings,
+        FilesAndLimitsConfig,
+        PythonToolsConfig,
+        WebSearchConfig,
+    ]:
         if not self.path.is_file():
             return (
                 InferenceConfig(),
                 AppearanceSettings(),
                 FilesAndLimitsConfig(),
                 PythonToolsConfig(),
+                WebSearchConfig(),
             )
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -293,13 +343,15 @@ class SettingsManager:
             app = AppearanceSettings.from_dict(raw.get("appearance", {}))
             files_cfg = FilesAndLimitsConfig.from_dict(raw.get("files", {}))
             py_cfg = PythonToolsConfig.from_dict(raw.get("python_tools", {}))
-            return cfg, app, files_cfg, py_cfg
+            web_cfg = WebSearchConfig.from_dict(raw.get("web_search", {}))
+            return cfg, app, files_cfg, py_cfg, web_cfg
         except Exception:
             return (
                 InferenceConfig(),
                 AppearanceSettings(),
                 FilesAndLimitsConfig(),
                 PythonToolsConfig(),
+                WebSearchConfig(),
             )
 
     def save(
@@ -308,6 +360,7 @@ class SettingsManager:
         app: AppearanceSettings,
         files_cfg: FilesAndLimitsConfig,
         py_cfg: PythonToolsConfig,
+        web_cfg: WebSearchConfig,
     ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -315,6 +368,7 @@ class SettingsManager:
             "appearance": app.to_dict(),
             "files": files_cfg.to_dict(),
             "python_tools": py_cfg.to_dict(),
+            "web_search": web_cfg.to_dict(),
         }
         self.path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
@@ -328,6 +382,7 @@ class SettingsManager:
         app: AppearanceSettings,
         files_cfg: FilesAndLimitsConfig,
         py_cfg: PythonToolsConfig,
+        web_cfg: WebSearchConfig,
     ) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -335,6 +390,7 @@ class SettingsManager:
             "appearance": app.to_dict(),
             "files": files_cfg.to_dict(),
             "python_tools": py_cfg.to_dict(),
+            "web_search": web_cfg.to_dict(),
         }
         target.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
@@ -344,14 +400,23 @@ class SettingsManager:
     @staticmethod
     def import_from(
         source: Path,
-    ) -> tuple[InferenceConfig, AppearanceSettings, FilesAndLimitsConfig, PythonToolsConfig]:
+    ) -> tuple[
+        InferenceConfig,
+        AppearanceSettings,
+        FilesAndLimitsConfig,
+        PythonToolsConfig,
+        WebSearchConfig,
+    ]:
         raw = json.loads(source.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("Plik ustawień musi zawierać obiekt JSON.")
-        if not any(k in raw for k in ("inference", "appearance", "files", "python_tools")):
-            raise ValueError("Brak wymaganych sekcji: inference / appearance / files / python_tools.")
+        if not any(k in raw for k in ("inference", "appearance", "files", "python_tools", "web_search")):
+            raise ValueError(
+                "Brak wymaganych sekcji: inference / appearance / files / python_tools / web_search."
+            )
         cfg = InferenceConfig.from_dict(raw.get("inference", {}))
         app = AppearanceSettings.from_dict(raw.get("appearance", {}))
         files_cfg = FilesAndLimitsConfig.from_dict(raw.get("files", {}))
         py_cfg = PythonToolsConfig.from_dict(raw.get("python_tools", {}))
-        return cfg, app, files_cfg, py_cfg
+        web_cfg = WebSearchConfig.from_dict(raw.get("web_search", {}))
+        return cfg, app, files_cfg, py_cfg, web_cfg

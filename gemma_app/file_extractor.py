@@ -343,7 +343,6 @@ def _extract_pdf(path: Path, cfg: FilesAndLimitsConfig) -> ExtractionResult:
     max_pages = max(1, cfg.pdf_max_text_pages)
     fitz_err = ""
 
-    # 1) PyMuPDF (fitz) — tekst + automatyczny render skanów do PNG
     try:
         import fitz
 
@@ -402,7 +401,6 @@ def _extract_pdf(path: Path, cfg: FilesAndLimitsConfig) -> ExtractionResult:
     except Exception as exc:
         fitz_err = str(exc)
 
-    # 2) pypdf
     try:
         from pypdf import PdfReader
 
@@ -441,7 +439,6 @@ def _extract_pdf(path: Path, cfg: FilesAndLimitsConfig) -> ExtractionResult:
     except Exception:
         pass
 
-    # 3) pdfplumber
     try:
         import pdfplumber
 
@@ -467,7 +464,6 @@ def _extract_pdf(path: Path, cfg: FilesAndLimitsConfig) -> ExtractionResult:
     except Exception:
         pass
 
-    # 4) pdftotext CLI w PATH
     pdftotext = shutil.which("pdftotext")
     if pdftotext:
         try:
@@ -1227,7 +1223,6 @@ def _extract_plain_text(path: Path, cfg: FilesAndLimitsConfig) -> ExtractionResu
 
 
 def extract_file(path: Path, limits: FilesAndLimitsConfig | None = None) -> ExtractionResult:
-    """Uniwersalny ekstraktor plików do tekstu (lub obrazów dla skanów PDF)."""
     if not path.is_file():
         return ExtractionResult(ok=False, error=f"Plik nie istnieje:\n{path}")
 

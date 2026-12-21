@@ -7,6 +7,8 @@ from gemma_app.config import SettingsManager
 from gemma_app.main_window import MainWindow
 from gemma_app.theme import build_qss
 
+import faulthandler, sys
+faulthandler.enable(file=sys.__stderr__, all_threads=True)
 
 def main() -> int:
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
@@ -20,10 +22,10 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     settings_mgr = SettingsManager()
-    cfg, appearance, files_cfg, py_cfg = settings_mgr.load()
+    cfg, appearance, files_cfg, py_cfg, web_cfg = settings_mgr.load()
     app.setStyleSheet(build_qss(appearance))
 
-    window = MainWindow(settings_mgr, cfg, appearance, files_cfg, py_cfg)
+    window = MainWindow(settings_mgr, cfg, appearance, files_cfg, py_cfg, web_cfg)
     window.show()
     return app.exec_()
 

@@ -4,7 +4,7 @@
     "model_path": "C:\\Users\\jan97\\Documents\\Projekty\\GEMMA_LLM\\model\\gemma-3-4b-it-UD-Q5_K_XL.gguf",
     "mmproj_path": "C:\\Users\\jan97\\Documents\\Projekty\\GEMMA_LLM\\model\\mmproj-F16.gguf",
     "ngl": 99,
-    "max_tokens": 2048,
+    "max_tokens": 5504,
     "ctx_size": 8192,
     "use_sampling_overrides": true,
     "temperature": 0.7,
@@ -187,6 +187,23 @@
     "max_stdout_chars": 4000,
     "max_output_files": 20,
     "max_file_write_bytes": 2000000,
+    "extra_instruction": ""
+  },
+  "web_search": {
+    "enabled": true,
+    "provider": "auto",
+    "auto_run": true,
+    "auto_feedback": true,
+    "presearch_enabled": true,
+    "max_auto_steps": 2,
+    "region": "pl-pl",
+    "max_results": 5,
+    "fetch_top_pages": 1,
+    "timeout_sec": 12,
+    "max_fetch_bytes": 2000000,
+    "max_page_chars": 3500,
+    "max_total_chars": 8000,
+    "searxng_url": "",
     "extra_instruction": ""
   }
 }

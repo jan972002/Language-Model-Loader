@@ -63,7 +63,7 @@ PROSE_FENCE_LANGS = {"text", "txt", "plain", "plaintext", "markdown", "md", "pro
 
 @dataclass(frozen=True)
 class ContentBlock:
-    kind: str  # "text" | "code"
+    kind: str
     text: str
     lang: str = ""
     closed: bool = True

@@ -46,7 +46,7 @@ _PROBE_LIBS: list[tuple[str, str]] = [
 
 @dataclass
 class ToolAction:
-    kind: str  # "python" | "file"
+    kind: str
     content: str
     filename: str = ""
     explicit: bool = True
@@ -314,9 +314,8 @@ def probe_python_env(python_exe: Path) -> str:
 
 
 class ToolExecutionWorker(QThread):
-    """Wykonuje akcje file: oraz python-run poza wątkiem GUI."""
 
-    finished_report = pyqtSignal(object)  # ExecutionReport
+    finished_report = pyqtSignal(object)
     log_line = pyqtSignal(str)
 
     def __init__(
