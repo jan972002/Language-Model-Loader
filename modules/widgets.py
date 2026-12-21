@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
     QAbstractSlider,
+    QLineEdit,
 )
 
 from .config import AppearanceSettings, SUPPORTED_IMAGE_EXTS, SUPPORTED_TEXT_EXTS
@@ -1088,11 +1089,56 @@ class ConversationListWidget(QListWidget):
         self._delegate = _ConversationDelegate(self)
         self.setItemDelegate(self._delegate)
         self._delegate.more_clicked.connect(self._open_menu_for_row)
+        self._palette: dict | None = None
+        self._ui_font_family: str | None = None
+        self._ui_font_size: int | None = None
 
     def apply_theme(self, appearance: AppearanceSettings) -> None:
         palette = get_palette(appearance)
+        self._palette = palette
+        self._ui_font_family = appearance.ui_font_family
+        self._ui_font_size = max(10, int(appearance.ui_font_size))
         self._delegate.apply_palette(palette, compact=appearance.bubble_compact)
         self.viewport().update()
+
+    def _build_context_menu_qss(self) -> str:
+        p = self._palette or {
+            "bg_surface": "#1e2028",
+            "border": "#2d313c",
+            "border_strong": "#3a3f4b",
+            "hover": "#2c303a",
+            "fg_primary": "#eef2f6",
+            "fg_muted": "#94a3b8",
+        }
+        return f"""
+            QMenu#ConvContextMenu {{
+                background-color: {p['bg_surface']};
+                color: {p['fg_primary']};
+                border: 1px solid {p['border_strong']};
+                border-radius: 10px;
+                padding: 5px;
+            }}
+            QMenu#ConvContextMenu::item {{
+                background-color: transparent;
+                color: {p['fg_primary']};
+                padding: 7px 18px 7px 14px;
+                margin: 1px 0px;
+                border-radius: 6px;
+                min-width: 132px;
+            }}
+            QMenu#ConvContextMenu::item:selected {{
+                background-color: {p['hover']};
+                color: {p['fg_primary']};
+            }}
+            QMenu#ConvContextMenu::item:disabled {{
+                color: {p['fg_muted']};
+            }}
+            QMenu#ConvContextMenu::separator {{
+                height: 1px;
+                background-color: {p['border']};
+                margin: 4px 8px;
+            }}
+        """
 
     def mouseMoveEvent(self, event) -> None:
         idx = self.indexAt(event.pos())
@@ -1128,9 +1174,21 @@ class ConversationListWidget(QListWidget):
             return
 
         menu = QMenu(self)
+        menu.setObjectName("ConvContextMenu")
+        menu.setWindowFlags(
+            menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
+        )
+        menu.setAttribute(Qt.WA_TranslucentBackground, True)
+        if self._ui_font_family and self._ui_font_size:
+            mf = QFont(self._ui_font_family)
+            mf.setPixelSize(self._ui_font_size)
+            menu.setFont(mf)
+        menu.setStyleSheet(self._build_context_menu_qss())
+
         act_rename = QAction("Zmień nazwę", menu)
         act_delete = QAction("Usuń", menu)
         menu.addAction(act_rename)
+        menu.addSeparator()
         menu.addAction(act_delete)
 
         chosen = menu.exec_(global_pos)
@@ -1327,3 +1385,426 @@ class CustomTitleBar(QFrame):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
+
+class ConfirmDialog(QDialog):
+    def __init__(
+        self,
+        title: str,
+        message: str = "",
+        confirm_text: str = "Usuń",
+        cancel_text: str = "Anuluj",
+        note: str = "",
+        danger: bool = True,
+        appearance: AppearanceSettings | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._drag_offset: QPoint | None = None
+
+        if appearance is not None:
+            p = get_palette(appearance)
+            font_family = appearance.ui_font_family
+            font_size = max(10, int(appearance.ui_font_size))
+        else:
+            p = {
+                "bg_surface": "#1e2028",
+                "bg_surface_alt": "#26282f",
+                "border_strong": "#3a3f4b",
+                "hover": "#2c303a",
+                "fg_primary": "#eef2f6",
+                "fg_secondary": "#cbd5e1",
+                "fg_muted": "#94a3b8",
+                "accent": "#3b82f6",
+                "accent_border": "#60a5fa",
+            }
+            font_family = self.font().family()
+            font_size = 13
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        card = QFrame(self)
+        card.setObjectName("ConfirmCard")
+        card.setMinimumWidth(340)
+        card.setMaximumWidth(440)
+        outer.addWidget(card)
+
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(10)
+
+        lbl_title = QLabel(title, card)
+        lbl_title.setObjectName("ConfirmTitle")
+        title_font = QFont(font_family)
+        title_font.setPixelSize(font_size + 3)
+        title_font.setBold(True)
+        lbl_title.setFont(title_font)
+        lbl_title.setWordWrap(True)
+        lay.addWidget(lbl_title)
+
+        lbl_msg = QLabel(message, card)
+        lbl_msg.setObjectName("ConfirmMessage")
+        body_font = QFont(font_family)
+        body_font.setPixelSize(font_size)
+        lbl_msg.setFont(body_font)
+        lbl_msg.setWordWrap(True)
+        lay.addWidget(lbl_msg)
+
+        if note:
+            lbl_note = QLabel(note, card)
+            lbl_note.setObjectName("ConfirmNote")
+            note_font = QFont(font_family)
+            note_font.setPixelSize(max(10, font_size - 1))
+            lbl_note.setFont(note_font)
+            lbl_note.setWordWrap(True)
+            lay.addWidget(lbl_note)
+
+        lay.addSpacing(8)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        self.btn_cancel = QPushButton(cancel_text, card)
+        self.btn_cancel.setObjectName("ConfirmCancelBtn")
+        self.btn_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel.setFont(body_font)
+        self.btn_cancel.setDefault(True)
+        self.btn_cancel.setAutoDefault(True)
+        self.btn_cancel.clicked.connect(self.reject)
+
+        self.btn_confirm = QPushButton(confirm_text, card)
+        self.btn_confirm.setObjectName("ConfirmActionBtn")
+        self.btn_confirm.setCursor(Qt.PointingHandCursor)
+        confirm_font = QFont(font_family)
+        confirm_font.setPixelSize(font_size)
+        confirm_font.setBold(True)
+        self.btn_confirm.setFont(confirm_font)
+        self.btn_confirm.clicked.connect(self.accept)
+
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addWidget(self.btn_confirm)
+        lay.addLayout(btn_row)
+
+        action_bg = "#dc2626" if danger else p["accent"]
+        action_hover = "#ef4444" if danger else p["accent_border"]
+        action_pressed = "#b91c1c" if danger else p["accent"]
+
+        self.setStyleSheet(
+            f"""
+            QFrame#ConfirmCard {{
+                background-color: {p['bg_surface']};
+                border: 1px solid {p['border_strong']};
+                border-radius: 14px;
+            }}
+            QLabel#ConfirmTitle {{
+                color: {p['fg_primary']};
+                background: transparent;
+                border: none;
+                padding: 0px 2px;
+            }}
+            QLabel#ConfirmMessage {{
+                color: {p['fg_secondary']};
+                background: transparent;
+                border: none;
+                padding: 0px 2px;
+            }}
+            QLabel#ConfirmNote {{
+                color: {p['fg_muted']};
+                background: transparent;
+                border: none;
+                padding: 0px 2px;
+            }}
+            QPushButton#ConfirmCancelBtn {{
+                background-color: {p['bg_surface_alt']};
+                color: {p['fg_primary']};
+                border: 1px solid {p['border_strong']};
+                border-radius: 8px;
+                padding: 7px 16px;
+                min-width: 84px;
+            }}
+            QPushButton#ConfirmCancelBtn:hover {{
+                background-color: {p['hover']};
+            }}
+            QPushButton#ConfirmCancelBtn:focus {{
+                border: 1px solid {p['accent_border']};
+            }}
+            QPushButton#ConfirmActionBtn {{
+                background-color: {action_bg};
+                color: #ffffff;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 7px 16px;
+                min-width: 84px;
+            }}
+            QPushButton#ConfirmActionBtn:hover {{
+                background-color: {action_hover};
+            }}
+            QPushButton#ConfirmActionBtn:pressed {{
+                background-color: {action_pressed};
+            }}
+            """
+        )
+        self.adjustSize()
+        self.btn_cancel.setFocus()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.adjustSize()
+        parent = self.parentWidget()
+        if parent is not None:
+            geo = self.frameGeometry()
+            geo.moveCenter(parent.frameGeometry().center())
+            self.move(geo.topLeft())
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if (event.buttons() & Qt.LeftButton) and self._drag_offset is not None:
+            self.move(event.globalPos() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+class TextInputDialog(QDialog):
+    def __init__(
+        self,
+        title: str,
+        label: str = "",
+        initial_text: str = "",
+        placeholder: str = "",
+        confirm_text: str = "Zapisz",
+        cancel_text: str = "Anuluj",
+        require_non_empty: bool = True,
+        appearance: AppearanceSettings | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._drag_offset: QPoint | None = None
+        self._require_non_empty = require_non_empty
+        self._first_show = True
+
+        if appearance is not None:
+            p = get_palette(appearance)
+            font_family = appearance.ui_font_family
+            font_size = max(10, int(appearance.ui_font_size))
+        else:
+            p = {
+                "bg_surface": "#1e2028",
+                "bg_surface_alt": "#26282f",
+                "bg_input": "#181a20",
+                "border_strong": "#3a3f4b",
+                "hover": "#2c303a",
+                "fg_primary": "#eef2f6",
+                "fg_secondary": "#cbd5e1",
+                "fg_muted": "#94a3b8",
+                "accent": "#3b82f6",
+                "accent_border": "#60a5fa",
+            }
+            font_family = self.font().family()
+            font_size = 13
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        card = QFrame(self)
+        card.setObjectName("InputCard")
+        card.setMinimumWidth(360)
+        card.setMaximumWidth(460)
+        outer.addWidget(card)
+
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(10)
+
+        body_font = QFont(font_family)
+        body_font.setPixelSize(font_size)
+
+        lbl_title = QLabel(title, card)
+        lbl_title.setObjectName("InputTitle")
+        title_font = QFont(font_family)
+        title_font.setPixelSize(font_size + 3)
+        title_font.setBold(True)
+        lbl_title.setFont(title_font)
+        lbl_title.setWordWrap(True)
+        lay.addWidget(lbl_title)
+
+        if label:
+            lbl_msg = QLabel(label, card)
+            lbl_msg.setObjectName("InputLabel")
+            lbl_msg.setFont(body_font)
+            lbl_msg.setWordWrap(True)
+            lay.addWidget(lbl_msg)
+
+        self.input_edit = QLineEdit(initial_text, card)
+        self.input_edit.setObjectName("InputField")
+        self.input_edit.setFont(body_font)
+        if placeholder:
+            self.input_edit.setPlaceholderText(placeholder)
+        self.input_edit.textChanged.connect(self._sync_confirm_state)
+        lay.addWidget(self.input_edit)
+
+        lay.addSpacing(6)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        self.btn_cancel = QPushButton(cancel_text, card)
+        self.btn_cancel.setObjectName("InputCancelBtn")
+        self.btn_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel.setFont(body_font)
+        self.btn_cancel.setAutoDefault(False)
+        self.btn_cancel.clicked.connect(self.reject)
+
+        self.btn_confirm = QPushButton(confirm_text, card)
+        self.btn_confirm.setObjectName("InputActionBtn")
+        self.btn_confirm.setCursor(Qt.PointingHandCursor)
+        confirm_font = QFont(font_family)
+        confirm_font.setPixelSize(font_size)
+        confirm_font.setBold(True)
+        self.btn_confirm.setFont(confirm_font)
+        self.btn_confirm.setDefault(True)
+        self.btn_confirm.setAutoDefault(True)
+        self.btn_confirm.clicked.connect(self._on_accept)
+
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addWidget(self.btn_confirm)
+        lay.addLayout(btn_row)
+
+        input_bg = p.get("bg_input", p["bg_surface_alt"])
+        muted_fg = p.get("fg_muted", p["fg_secondary"])
+
+        self.setStyleSheet(
+            f"""
+            QFrame#InputCard {{
+                background-color: {p['bg_surface']};
+                border: 1px solid {p['border_strong']};
+                border-radius: 14px;
+            }}
+            QLabel#InputTitle {{
+                color: {p['fg_primary']};
+                background: transparent;
+                border: none;
+                padding: 0px 2px;
+            }}
+            QLabel#InputLabel {{
+                color: {p['fg_secondary']};
+                background: transparent;
+                border: none;
+                padding: 0px 2px;
+            }}
+            QLineEdit#InputField {{
+                background-color: {input_bg};
+                color: {p['fg_primary']};
+                border: 1px solid {p['border_strong']};
+                border-radius: 8px;
+                padding: 6px 12px;
+                min-height: {max(24, font_size + 8)}px;
+                selection-background-color: {p['accent']};
+                selection-color: #ffffff;
+            }}
+            QLineEdit#InputField:focus {{
+                border: 1px solid {p['accent_border']};
+            }}
+            QPushButton#InputCancelBtn {{
+                background-color: {p['bg_surface_alt']};
+                color: {p['fg_primary']};
+                border: 1px solid {p['border_strong']};
+                border-radius: 8px;
+                padding: 7px 16px;
+                min-width: 84px;
+            }}
+            QPushButton#InputCancelBtn:hover {{
+                background-color: {p['hover']};
+            }}
+            QPushButton#InputCancelBtn:focus {{
+                border: 1px solid {p['accent_border']};
+            }}
+            QPushButton#InputActionBtn {{
+                background-color: {p['accent']};
+                color: #ffffff;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 7px 16px;
+                min-width: 84px;
+            }}
+            QPushButton#InputActionBtn:hover {{
+                background-color: {p['accent_border']};
+            }}
+            QPushButton#InputActionBtn:pressed {{
+                background-color: {p['accent']};
+            }}
+            QPushButton#InputActionBtn:disabled {{
+                background-color: {p['bg_surface_alt']};
+                color: {muted_fg};
+                border: 1px solid {p['border_strong']};
+            }}
+            """
+        )
+        self._sync_confirm_state()
+        self.adjustSize()
+
+    def value(self) -> str:
+        return " ".join(self.input_edit.text().split())
+
+    def _sync_confirm_state(self) -> None:
+        if self._require_non_empty:
+            self.btn_confirm.setEnabled(bool(self.value()))
+
+    def _on_accept(self) -> None:
+        if self._require_non_empty and not self.value():
+            self.input_edit.setFocus()
+            return
+        self.accept()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.adjustSize()
+        parent = self.parentWidget()
+        if parent is not None:
+            geo = self.frameGeometry()
+            geo.moveCenter(parent.frameGeometry().center())
+            self.move(geo.topLeft())
+        if self._first_show:
+            self._first_show = False
+            self.input_edit.setFocus()
+            self.input_edit.selectAll()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if (event.buttons() & Qt.LeftButton) and self._drag_offset is not None:
+            self.move(event.globalPos() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)

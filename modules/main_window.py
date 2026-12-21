@@ -32,6 +32,7 @@ from PyQt5.QtWidgets import (
     QStackedWidget,
     QVBoxLayout,
     QWidget,
+
 )
 
 from .config import (
@@ -57,7 +58,7 @@ from .settings_page import SettingsPage
 from .storage import ChatMessage, Conversation, SessionStore
 from .theme import build_qss, get_palette
 from .web_search import WebAction, WebReport, WebSearchWorker, parse_web_actions
-from .widgets import ChatViewport, ComposerBox, ConversationListWidget, CustomTitleBar
+from .widgets import ChatViewport, ComposerBox, ConversationListWidget, ConfirmDialog, CustomTitleBar, TextInputDialog
 
 _APP_WINDOW_TITLE = "LLM Desktop Launcher"
 _QUANT_TAIL_RE = re.compile(
@@ -249,8 +250,8 @@ class MainWindow(QMainWindow):
         self._model_paths: list[Path] = []
 
         self._conversations: list[Conversation] = self.store.list_conversations()
-        self.current_conv: Conversation = (
-            self._conversations[0] if self._conversations else self.store.create_conversation()
+        self.current_conv: Conversation | None = (
+            self._conversations[0] if self._conversations else None
         )
         self._sync_app_font()
         self._build_ui()
@@ -1008,7 +1009,7 @@ class MainWindow(QMainWindow):
         if sessions_changed:
             self.store = SessionStore(self.files_cfg.sessions_dir)
             convs = self.store.list_conversations()
-            self.current_conv = convs[0] if convs else self.store.create_conversation("Nowy czat")
+            self.current_conv = convs[0] if convs else None
             self.runner.mark_needs_clear()
             self._refresh_sidebar()
             self._load_conversation(self.current_conv)
@@ -1025,21 +1026,25 @@ class MainWindow(QMainWindow):
         self._conversations = self.store.list_conversations()
         self.conv_list.blockSignals(True)
         self.conv_list.clear()
-        selected_row = 0
+        selected_row = -1
+        active_id = self.current_conv.id if self.current_conv is not None else None
         for idx, c in enumerate(self._conversations):
             item = QListWidgetItem(c.title)
             item.setData(Qt.UserRole, c.id)
             item.setToolTip(c.title)
             self.conv_list.addItem(item)
-            if c.id == self.current_conv.id:
+            if active_id is not None and c.id == active_id:
                 selected_row = idx
-        if self._conversations:
+        if selected_row >= 0:
             self.conv_list.setCurrentRow(selected_row)
+        else:
+            self.conv_list.clearSelection()
+            self.conv_list.setCurrentItem(None)
         self.conv_list.blockSignals(False)
 
-    def _load_conversation(self, conv: Conversation) -> None:
+    def _load_conversation(self, conv: Conversation | None) -> None:
         self.current_conv = conv
-        self.lbl_title.setText(conv.title)
+        self.lbl_title.setText(conv.title if conv is not None else "Nowy czat")
         self._pending_actions.clear()
         self._fallback_actions.clear()
         self._web_pending_actions.clear()
@@ -1047,7 +1052,7 @@ class MainWindow(QMainWindow):
         self._web_presearch_context = None
         self._refresh_tool_panel()
         self.viewport.clear_messages()
-        if not conv.messages:
+        if conv is None or not conv.messages:
             self.viewport.show_empty_state()
             return
         for m in conv.messages:
@@ -1069,10 +1074,19 @@ class MainWindow(QMainWindow):
 
     def _select_current_in_sidebar(self) -> None:
         self.conv_list.blockSignals(True)
-        for idx in range(self.conv_list.count()):
-            if self.conv_list.item(idx).data(Qt.UserRole) == self.current_conv.id:
-                self.conv_list.setCurrentRow(idx)
-                break
+        if self.current_conv is None:
+            self.conv_list.clearSelection()
+            self.conv_list.setCurrentItem(None)
+        else:
+            matched = False
+            for idx in range(self.conv_list.count()):
+                if self.conv_list.item(idx).data(Qt.UserRole) == self.current_conv.id:
+                    self.conv_list.setCurrentRow(idx)
+                    matched = True
+                    break
+            if not matched:
+                self.conv_list.clearSelection()
+                self.conv_list.setCurrentItem(None)
         self.conv_list.blockSignals(False)
 
     def _create_new_chat(self) -> None:
@@ -1081,12 +1095,12 @@ class MainWindow(QMainWindow):
                 self, "Praca w toku", "Poczekaj na zakończenie operacji przed zmianą czatu."
             )
             return
-        conv = self.store.create_conversation("Nowy czat")
-        self.current_conv = conv
+        self.current_conv = None
         self.runner.mark_needs_clear()
         self._refresh_sidebar()
-        self._load_conversation(conv)
+        self._load_conversation(None)
         self._switch_tab(self._TAB_CHAT)
+        self.composer.input_edit.setFocus()
 
     def _rename_conversation(self, conv_id: str) -> None:
         if self._is_busy():
@@ -1096,22 +1110,25 @@ class MainWindow(QMainWindow):
         if conv is None:
             return
 
-        new_title, ok = QInputDialog.getText(
-            self,
-            "Zmień nazwę czatu",
-            "Nowa nazwa:",
-            text=conv.title,
+        dlg = TextInputDialog(
+            title="Zmień nazwę czatu",
+            initial_text=conv.title,
+            placeholder="Wpisz nazwę rozmowy…",
+            confirm_text="Zapisz",
+            cancel_text="Anuluj",
+            appearance=self.appearance,
+            parent=self,
         )
-        if not ok:
+        if dlg.exec_() != QDialog.Accepted:
             return
 
-        cleaned = " ".join(new_title.split())
-        if not cleaned:
+        cleaned = dlg.value()
+        if not cleaned or cleaned == conv.title:
             return
 
         conv.title = cleaned
         self.store.save(conv)
-        if conv.id == self.current_conv.id:
+        if self.current_conv is not None and conv.id == self.current_conv.id:
             self.current_conv.title = cleaned
             self.lbl_title.setText(cleaned)
         self._refresh_sidebar()
@@ -1120,27 +1137,32 @@ class MainWindow(QMainWindow):
         if self._is_busy():
             return
 
-        target_id = conv_id or self.current_conv.id
+        target_id = conv_id or (self.current_conv.id if self.current_conv is not None else None)
+        if not target_id:
+            return
+
         conv = next((c for c in self._conversations if c.id == target_id), None)
         if conv is None:
             return
 
-        reply = QMessageBox.question(
-            self,
-            "Usuń czat",
-            f"Usunąć rozmowę „{conv.title}”?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
+        dlg = ConfirmDialog(
+            title=f"Usunąć rozmowę „{conv.title}”?",
+            message="Tej operacji nie można cofnąć.",
+            confirm_text="Usuń",
+            cancel_text="Anuluj",
+            danger=True,
+            appearance=self.appearance,
+            parent=self,
         )
-        if reply != QMessageBox.Yes:
+        if dlg.exec_() != QDialog.Accepted:
             return
 
-        deleting_current = target_id == self.current_conv.id
+        deleting_current = self.current_conv is not None and target_id == self.current_conv.id
         self.store.delete(target_id)
         convs = self.store.list_conversations()
 
         if deleting_current:
-            self.current_conv = convs[0] if convs else self.store.create_conversation("Nowy czat")
+            self.current_conv = convs[0] if convs else None
             self.runner.mark_needs_clear()
             self._refresh_sidebar()
             self._load_conversation(self.current_conv)
@@ -1153,10 +1175,10 @@ class MainWindow(QMainWindow):
         current_files: list[Path],
     ) -> list[Path]:
         candidates: list[Path] = [*current_files, *current_images]
-        for msg in reversed(self.current_conv.messages[-4:]):
+        history_msgs = self.current_conv.messages[-4:] if self.current_conv is not None else []
+        for msg in reversed(history_msgs):
             candidates.extend(Path(p) for p in msg.files)
             candidates.extend(Path(p) for p in msg.images)
-
         seen: set[Path] = set()
         out: list[Path] = []
         for p in candidates:
@@ -1240,6 +1262,13 @@ class MainWindow(QMainWindow):
             self.composer.set_running(False)
             return
 
+        created_now = False
+        if self.current_conv is None:
+            clean = " ".join(prompt.split())
+            title = (clean[:36] + "…") if len(clean) > 36 else (clean or "Nowy czat")
+            self.current_conv = self.store.create_conversation(title)
+            created_now = True
+
         history_snapshot = list(self.current_conv.messages)
         tool_inputs = self._recent_tool_input_files(images, files) if self.py_cfg.enabled else []
 
@@ -1254,7 +1283,7 @@ class MainWindow(QMainWindow):
         if self.current_conv.title == "Nowy czat":
             clean = " ".join(prompt.split())
             self.current_conv.title = (clean[:36] + "…") if len(clean) > 36 else clean
-            self.lbl_title.setText(self.current_conv.title)
+        self.lbl_title.setText(self.current_conv.title)
 
         self.store.save(self.current_conv)
         self._refresh_sidebar()
@@ -1276,8 +1305,14 @@ class MainWindow(QMainWindow):
             web_cfg=self.web_cfg,
         )
         if not ok:
-            self.current_conv.messages.pop()
-            self.store.save(self.current_conv)
+            if created_now:
+                self.store.delete(self.current_conv.id)
+                self.current_conv = None
+                self.lbl_title.setText("Nowy czat")
+                self._refresh_sidebar()
+            else:
+                self.current_conv.messages.pop()
+                self.store.save(self.current_conv)
             self.viewport.finish_assistant_stream("(nie udało się uruchomić procesu)")
             self.composer.set_running(False)
 
@@ -1293,8 +1328,10 @@ class MainWindow(QMainWindow):
         self.viewport.set_assistant_text(final_text)
         self.viewport.finish_assistant_stream(fallback_if_empty=final_text)
 
-        self.current_conv.messages.append(ChatMessage(role="assistant", text=final_text))
-        self.store.save(self.current_conv)
+        if self.current_conv is not None:
+            self.current_conv.messages.append(ChatMessage(role="assistant", text=final_text))
+            self.store.save(self.current_conv)
+
 
         if not ok:
             self._switch_tab(self._TAB_LOGS)
@@ -1422,7 +1459,7 @@ class MainWindow(QMainWindow):
         self._refresh_tool_panel()
 
     def _start_tool_worker(self, actions: list[ToolAction]) -> None:
-        self._tool_conv_id = self.current_conv.id
+        self._tool_conv_id = self.current_conv.id if self.current_conv is not None else None
         tool_inputs = self._recent_tool_input_files([], [])
         self._tool_worker = ToolExecutionWorker(
             actions=actions,
@@ -1461,6 +1498,7 @@ class MainWindow(QMainWindow):
         if (
             self.py_cfg.enabled
             and self.py_cfg.auto_feedback
+            and self.current_conv is not None
             and worker_conv_id == self.current_conv.id
             and not self.runner.is_running
             and self._web_worker is None
@@ -1541,7 +1579,7 @@ class MainWindow(QMainWindow):
         worker.deleteLater()
 
     def _start_web_worker(self, actions: list[WebAction], mode: str) -> None:
-        self._web_conv_id = self.current_conv.id
+        self._web_conv_id = self.current_conv.id if self.current_conv is not None else None
         worker = WebSearchWorker(actions=actions, web_cfg=self.web_cfg, mode=mode, parent=self)
         self._web_worker = worker
         worker.log_line.connect(self._on_stderr)
@@ -1588,6 +1626,7 @@ class MainWindow(QMainWindow):
         if (
             self.web_cfg.enabled
             and self.web_cfg.auto_feedback
+            and self.current_conv is not None
             and worker_conv_id == self.current_conv.id
             and not self.runner.is_running
             and self._tool_worker is None
