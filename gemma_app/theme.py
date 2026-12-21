@@ -237,7 +237,9 @@ QMainWindow, QDialog, QMessageBox {{
     font-family: "{ui_font}", "Segoe UI", Arial, sans-serif;
     font-size: {ui_sz}px;
 }}
-
+QMainWindow[qss_rounded="true"] {{
+    background-color: transparent;
+}}
 QLabel, QCheckBox {{
     background-color: transparent;
     color: {p['fg_primary']};
@@ -325,7 +327,37 @@ QLabel#CodeMetaLabel {{
     font-size: {max(9, ui_sz - 2)}px;
 }}
 
-/* Panele */
+QFrame#WindowRoot {{
+    background-color: {p['bg_app']};
+    border: 1px solid {p['border_strong']};
+}}
+QFrame#WindowRoot[maximized="true"],
+QFrame#WindowRoot[dwm_rounded="true"] {{
+    border: none;
+}}
+
+QFrame#WindowRoot[qss_rounded="true"] {{
+    border-radius: 12px;
+}}
+QFrame#WindowRoot[qss_rounded="true"] QFrame#CustomTitleBar {{
+    border-top-left-radius: 11px;
+    border-top-right-radius: 11px;
+}}
+QFrame#WindowRoot[qss_rounded="true"] QPushButton#WinCloseBtn {{
+    border-top-right-radius: 11px;
+}}
+QFrame#WindowRoot[qss_rounded="true"] QFrame#Sidebar {{
+    border-bottom-left-radius: 11px;
+}}
+QFrame#WindowRoot[qss_rounded="true"] QFrame#ChatArea,
+QFrame#WindowRoot[qss_rounded="true"] QFrame#LogPage,
+QFrame#WindowRoot[qss_rounded="true"] QFrame#SettingsPage {{
+    border-bottom-left-radius: 11px;
+    border-bottom-right-radius: 11px;
+}}
+QFrame#WindowRoot[qss_rounded="true"] QFrame#SettingsFooter {{
+    border-bottom-right-radius: 11px;
+}}
 QFrame#Sidebar {{
     background-color: {p['bg_sidebar']};
     border: none;

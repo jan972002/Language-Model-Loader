@@ -7,7 +7,7 @@ import ctypes.wintypes
 import sys
 
 from PyQt5.QtCore import QThread, Qt, QUrl, QEvent
-from PyQt5.QtGui import QDesktopServices, QFont, QKeySequence, QTextCursor
+from PyQt5.QtGui import QDesktopServices, QFont, QKeySequence, QTextCursor, QColor
 from PyQt5.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -54,7 +54,7 @@ from .python_tools import (
 from .runner import LlamaProcessRunner
 from .settings_page import SettingsPage
 from .storage import ChatMessage, Conversation, SessionStore
-from .theme import build_qss
+from .theme import build_qss, get_palette
 from .web_search import WebAction, WebReport, WebSearchWorker, parse_web_actions
 from .widgets import ChatViewport, ComposerBox, ConversationListWidget, CustomTitleBar
 
@@ -86,7 +86,7 @@ class MainWindow(QMainWindow):
         web_cfg: WebSearchConfig,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("Gemma 3 Desktop Agent")
+        self.setWindowTitle("LLM Desktop Launcher")
         self.setMinimumSize(720, 520)
         self.settings_mgr = settings_mgr
         self.cfg = cfg
@@ -98,6 +98,11 @@ class MainWindow(QMainWindow):
         self.runner = LlamaProcessRunner(self)
 
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
+        self._use_dwm_round = (
+                sys.platform == "win32" and sys.getwindowsversion().build >= 22000
+        )
+        if not self._use_dwm_round:
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
 
         self._tool_worker: ToolExecutionWorker | None = None
         self._tool_conv_id: str | None = None
@@ -143,14 +148,57 @@ class MainWindow(QMainWindow):
         else:
             self.showMaximized()
 
+    def _apply_dwm_window_style(self) -> None:
+        if not self._use_dwm_round:
+            return
+        try:
+            hwnd = ctypes.wintypes.HWND(int(self.winId()))
+            dwmapi = ctypes.windll.dwmapi
+            dwmapi.DwmSetWindowAttribute.argtypes = [
+                ctypes.wintypes.HWND,
+                ctypes.wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.wintypes.DWORD,
+            ]
+            dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+            pref = ctypes.c_int(2)
+            dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+
+            c = QColor(get_palette(self.appearance)["border_strong"])
+            colorref = ctypes.c_uint32((c.blue() << 16) | (c.green() << 8) | c.red())
+            dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(colorref), ctypes.sizeof(colorref))
+        except Exception:
+            pass
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_dwm_window_style()
+
     def _sync_window_chrome(self) -> None:
         is_max = self.isMaximized()
+        qss_round = (not self._use_dwm_round) and (not is_max)
+
+        self.setProperty("qss_rounded", qss_round)
         if hasattr(self, "title_bar"):
             self.title_bar.set_maximized(is_max)
+
         if hasattr(self, "root_frame"):
             self.root_frame.setProperty("maximized", is_max)
-            self.root_frame.style().unpolish(self.root_frame)
-            self.root_frame.style().polish(self.root_frame)
+            self.root_frame.setProperty("dwm_rounded", self._use_dwm_round)
+            self.root_frame.setProperty("qss_rounded", qss_round)
+
+            widgets = [self, self.root_frame, self.title_bar, self.title_bar.btn_close, self.sidebar]
+            for i in range(self.stack.count()):
+                widgets.append(self.stack.widget(i))
+            footer = self.settings_page.findChild(QFrame, "SettingsFooter")
+            if footer is not None:
+                widgets.append(footer)
+
+            for w in widgets:
+                w.style().unpolish(w)
+                w.style().polish(w)
+                w.update()
 
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.WindowStateChange:
@@ -691,6 +739,7 @@ class MainWindow(QMainWindow):
         self._apply_composer_width()
         self.viewport.apply_appearance(self.appearance)
         self.title_bar.apply_theme(self.appearance)
+        self._apply_dwm_window_style()
         self.conv_list.apply_theme(self.appearance)
         self.settings_page.update_preview(self.appearance)
 
