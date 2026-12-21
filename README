@@ -1,3 +1,21 @@
-For app to work propperly, you need to add:
-- bin folder with llama.cpp binaries
-- model folder with propper model for text and image worker
+Language Model Launcher
+
+A PyQt5-based desktop launcher for local language models, organized around a modular Python architecture (`Launcher.py` and compiled/source modules under `modules/`).
+
+Setup & Requirements
+
+For the app to work properly, you need to add:
+- `bin` folder with `llama.cpp` binaries
+- `model` folder with proper model(s) for the text and image worker
+
+Building
+
+This project uses Python 3.12, PyQt5, and Nuitka (with MinGW/GCC on Windows) via `build_app.py` to compile `modules/*.py` into `.pyd` extensions and build the standalone launcher executable.
+
+Disclaimer
+
+Application and code are distributed "As is", without warranty of any kind, express or implied.
+
+License & Ownership
+
+The author reserves all rights to the code they wrote. Commercial use is not permitted. Exact terms of use are specified in the `LICENSE` file - Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International.
