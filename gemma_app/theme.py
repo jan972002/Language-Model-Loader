@@ -355,7 +355,6 @@ QFrame#SettingsFooter {{
     border-top: 1px solid {p['border']};
 }}
 
-/* Lista rozmów */
 QListWidget#ConvList {{
     background-color: transparent;
     border: none;
@@ -364,10 +363,10 @@ QListWidget#ConvList {{
     font-size: {ui_sz}px;
 }}
 QListWidget#ConvList::item {{
-    padding: {8 if appearance.bubble_compact else 10}px 12px;
-    margin: 2px 0;
-    border-radius: 10px;
-    border: 1px solid transparent;
+    background: transparent;
+    border: none;
+    padding: 0px;
+    margin: 0px;
 }}
 QListWidget#ConvList::item:hover {{
     background-color: {p['hover']};

@@ -832,43 +832,78 @@ class _ConversationDelegate(QStyledItemDelegate):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.hover_row: int = -1
-        self._btn_size = 24
+        self._btn_size = 26
         self._margin = 6
+        self._row_height = 40
 
-    def _more_rect(self, option_rect: QRect) -> QRect:
+        self.bg_selected = QColor("#1e3a5f")
+        self.border_selected = QColor("#60a5fa")
+        self.bg_hover = QColor("#2c303a")
+        self.fg_selected = QColor("#eef2f6")
+        self.fg_normal = QColor("#cbd5e1")
+        self.btn_bg_normal = QColor("#26282f")
+        self.btn_bg_hover = QColor("#515868")
+        self.dots_color = QColor("#eef2f6")
+
+    def apply_palette(self, palette: dict, compact: bool = False) -> None:
+        self.bg_selected = QColor(palette["accent_soft"])
+        self.border_selected = QColor(palette["accent_border"])
+        self.bg_hover = QColor(palette["hover"])
+        self.fg_selected = QColor(palette["fg_primary"])
+        self.fg_normal = QColor(palette["fg_secondary"])
+        self.btn_bg_normal = QColor(palette["bg_surface_alt"])
+        self.btn_bg_hover = QColor(palette["scroll_hover"])
+        self.dots_color = QColor(palette["fg_primary"])
+        self._row_height = 36 if compact else 42
+
+    def _row_rect(self, option_rect: QRect) -> QRect:
+        return option_rect.adjusted(2, 3, -2, -3)
+
+    def _more_rect(self, row_rect: QRect) -> QRect:
         return QRect(
-            option_rect.right() - self._margin - self._btn_size,
-            option_rect.center().y() - self._btn_size // 2,
+            row_rect.right() - self._margin - self._btn_size,
+            row_rect.center().y() - self._btn_size // 2,
             self._btn_size,
             self._btn_size,
         )
 
     def sizeHint(self, option, index) -> QSize:
         s = super().sizeHint(option, index)
-        return QSize(s.width(), max(36, s.height()))
+        return QSize(s.width(), max(self._row_height, s.height()))
 
     def paint(self, painter: QPainter, option, index) -> None:
         painter.save()
-        rect = option.rect
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        row_rect = self._row_rect(option.rect)
+        pill_radius = row_rect.height() / 2.0
+
         is_selected = bool(option.state & QStyle.State_Selected)
         is_hover = index.row() == self.hover_row
 
         if is_selected:
-            painter.fillRect(rect, QColor("#2a3342"))
+            painter.setPen(QPen(self.border_selected, 1))
+            painter.setBrush(self.bg_selected)
+            painter.drawRoundedRect(row_rect.adjusted(0, 0, -1, -1), pill_radius, pill_radius)
         elif is_hover:
-            painter.fillRect(rect, QColor("#1e2430"))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.bg_hover)
+            painter.drawRoundedRect(row_rect, pill_radius, pill_radius)
 
         show_more = is_hover or is_selected
-        btn_rect = self._more_rect(rect)
+        btn_rect = self._more_rect(row_rect)
 
+        text_left = row_rect.left() + 14
+        text_right = (btn_rect.left() - 6) if show_more else (row_rect.right() - 14)
         text_rect = QRect(
-            rect.left() + 10,
-            rect.top(),
-            (btn_rect.left() - rect.left() - 6) if show_more else (rect.width() - 16),
-            rect.height(),
+            text_left,
+            row_rect.top(),
+            max(20, text_right - text_left),
+            row_rect.height(),
         )
+
         title = str(index.data(Qt.DisplayRole) or "")
-        painter.setPen(QColor("#e6edf3" if is_selected else "#cbd5e1"))
+        painter.setPen(self.fg_selected if is_selected else self.fg_normal)
         font = QFont(option.font)
         if is_selected:
             font.setBold(True)
@@ -877,21 +912,29 @@ class _ConversationDelegate(QStyledItemDelegate):
         painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
 
         if show_more:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#334155"))
-            painter.drawRoundedRect(btn_rect, 6, 6)
+            parent_view = self.parent()
+            over_btn = False
+            if parent_view is not None:
+                local_pos = parent_view.viewport().mapFromGlobal(parent_view.cursor().pos())
+                over_btn = btn_rect.contains(local_pos)
 
-            painter.setPen(QPen(QColor("#f8fafc"), 1))
-            painter.setBrush(QColor("#f8fafc"))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.btn_bg_hover if over_btn else self.btn_bg_normal)
+            btn_radius = btn_rect.height() / 2.0
+            painter.drawRoundedRect(btn_rect, btn_radius, btn_radius)
+
+            painter.setBrush(self.dots_color)
+            cx = btn_rect.center().x()
             cy = btn_rect.center().y()
             for dx in (-5, 0, 5):
-                painter.drawEllipse(btn_rect.center().x() + dx - 1, cy - 1, 3, 3)
+                painter.drawEllipse(cx + dx - 1, cy - 1, 3, 3)
 
         painter.restore()
 
     def editorEvent(self, event, model, option, index):
         if event.type() == event.MouseButtonRelease and event.button() == Qt.LeftButton:
-            if self._more_rect(option.rect).contains(event.pos()):
+            row_rect = self._row_rect(option.rect)
+            if self._more_rect(row_rect).contains(event.pos()):
                 self.more_clicked.emit(index.row(), event.globalPos())
                 return True
         return super().editorEvent(event, model, option, index)
@@ -904,15 +947,21 @@ class ConversationListWidget(QListWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
         self._delegate = _ConversationDelegate(self)
         self.setItemDelegate(self._delegate)
         self._delegate.more_clicked.connect(self._open_menu_for_row)
+
+    def apply_theme(self, appearance: AppearanceSettings) -> None:
+        palette = get_palette(appearance)
+        self._delegate.apply_palette(palette, compact=appearance.bubble_compact)
+        self.viewport().update()
 
     def mouseMoveEvent(self, event) -> None:
         row = self.indexAt(event.pos()).row()
         if row != self._delegate.hover_row:
             self._delegate.hover_row = row
-            self.viewport().update()
+        self.viewport().update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
