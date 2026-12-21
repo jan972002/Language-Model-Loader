@@ -1,0 +1,851 @@
+from pathlib import Path
+
+from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QPixmap, QTextOption
+from PyQt5.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config import AppearanceSettings, SUPPORTED_IMAGE_EXTS, SUPPORTED_TEXT_EXTS
+from .markdown_parser import (
+    CodeSyntaxHighlighter,
+    ContentBlock,
+    display_lang_name,
+    is_prose_fence,
+    markdown_to_html,
+    parse_blocks,
+)
+from .storage import ChatMessage
+from .theme import get_palette
+
+
+def _text_width(fm, text: str) -> int:
+    if hasattr(fm, "horizontalAdvance"):
+        return fm.horizontalAdvance(text)
+    return fm.width(text)
+
+
+def _iter_doc_blocks(doc):
+    block = doc.begin()
+    while block.isValid():
+        yield block
+        block = block.next()
+
+
+class ImagePreviewDialog(QDialog):
+    def __init__(self, image_path: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(Path(image_path).name)
+        self.resize(900, 680)
+        self._pixmap = QPixmap(image_path)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        self._lbl = QLabel()
+        self._lbl.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self._lbl, 1)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        if self._pixmap.isNull():
+            self._lbl.setText("Nie udało się wczytać obrazu.")
+            return
+        target = self._lbl.size()
+        if target.width() < 20 or target.height() < 20:
+            target = self.size()
+        self._lbl.setPixmap(self._pixmap.scaled(target, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._refresh()
+
+
+class ClickableThumb(QLabel):
+    def __init__(self, image_path: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._path = image_path
+        self.setObjectName("ThumbLabel")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(f"Kliknij, aby powiększyć:\n{image_path}")
+        pm = QPixmap(image_path)
+        if not pm.isNull():
+            self.setPixmap(pm.scaled(200, 134, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.setText(Path(image_path).name)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and Path(self._path).is_file():
+            dlg = ImagePreviewDialog(self._path, self.window())
+            dlg.exec_()
+        super().mousePressEvent(event)
+
+
+class CodeBlockWidget(QFrame):
+    """Kopiowalna karta dla bloku kodu lub tekstu wygenerowanego z polecenia."""
+
+    def __init__(
+        self,
+        code: str,
+        lang: str,
+        appearance: AppearanceSettings,
+        closed: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("CodeCard")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+
+        self._raw_code = code
+        self._lang = lang
+        self._appearance = appearance
+        self._closed = closed
+        self._copy_reset_token = 0
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        header = QFrame()
+        header.setObjectName("CodeHeader")
+        h_lay = QHBoxLayout(header)
+        h_lay.setContentsMargins(12, 6, 8, 6)
+        h_lay.setSpacing(8)
+
+        self.lbl_lang = QLabel()
+        self.lbl_lang.setObjectName("CodeLangLabel")
+        self.lbl_meta = QLabel()
+        self.lbl_meta.setObjectName("CodeMetaLabel")
+
+        self.btn_copy = QPushButton("Kopiuj")
+        self.btn_copy.setObjectName("CopyBtn")
+        self.btn_copy.setCursor(Qt.PointingHandCursor)
+        self.btn_copy.clicked.connect(self._copy_to_clipboard)
+
+        h_lay.addWidget(self.lbl_lang)
+        h_lay.addWidget(self.lbl_meta)
+        h_lay.addStretch()
+        h_lay.addWidget(self.btn_copy)
+        root.addWidget(header)
+
+        self.editor = QPlainTextEdit()
+        self.editor.setReadOnly(True)
+        self.editor.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.editor.setFrameStyle(QFrame.NoFrame)
+        self.editor.document().setDocumentMargin(10)
+        self.editor.setTabStopDistance(28)
+
+        palette = get_palette(appearance)
+        self._highlighter = CodeSyntaxHighlighter(
+            self.editor.document(),
+            lang=lang,
+            palette=palette,
+            enabled=appearance.syntax_highlight,
+        )
+        root.addWidget(self.editor)
+
+        self._apply_editor_mode()
+        self.set_code(code, lang, closed)
+
+    def _is_wrapped(self) -> bool:
+        return is_prose_fence(self._lang) or self._appearance.wrap_code_lines
+
+    def _apply_editor_mode(self) -> None:
+        if is_prose_fence(self._lang):
+            self.editor.setObjectName("TextCardEditor")
+        else:
+            self.editor.setObjectName("CodeEditor")
+
+        if self._is_wrapped():
+            self.editor.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+            self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        else:
+            self.editor.setWordWrapMode(QTextOption.NoWrap)
+            self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+
+        self.editor.style().unpolish(self.editor)
+        self.editor.style().polish(self.editor)
+
+    def set_code(self, code: str, lang: str, closed: bool = True) -> None:
+        lang_changed = lang != self._lang
+        self._raw_code = code
+        self._lang = lang
+        self._closed = closed
+
+        self.lbl_lang.setText(display_lang_name(lang))
+        line_count = len(code.split("\n")) if code else 0
+        if not closed:
+            self.lbl_meta.setText(f"·  {line_count} linii (piszę…)")
+        else:
+            suffix = "linia" if line_count == 1 else ("linie" if 2 <= line_count % 10 <= 4 and not 12 <= line_count % 100 <= 14 else "linii")
+            self.lbl_meta.setText(f"·  {line_count} {suffix}")
+
+        if lang_changed:
+            self._apply_editor_mode()
+            palette = get_palette(self._appearance)
+            self._highlighter.configure(lang, palette, self._appearance.syntax_highlight)
+
+        if self.editor.toPlainText() != code:
+            sb_v = self.editor.verticalScrollBar().value()
+            sb_h = self.editor.horizontalScrollBar().value()
+            self.editor.setPlainText(code)
+            self.editor.verticalScrollBar().setValue(sb_v)
+            self.editor.horizontalScrollBar().setValue(sb_h)
+
+        QTimer.singleShot(0, self.update_height)
+
+    def apply_appearance(self, appearance: AppearanceSettings) -> None:
+        self._appearance = appearance
+        self._apply_editor_mode()
+        palette = get_palette(appearance)
+        self._highlighter.configure(self._lang, palette, appearance.syntax_highlight)
+        QTimer.singleShot(0, self.update_height)
+
+    def update_height(self) -> None:
+        doc = self.editor.document()
+        fm = self.editor.fontMetrics()
+        vp_w = max(120, self.editor.viewport().width())
+
+        if self._is_wrapped():
+            doc.setTextWidth(vp_w)
+            layout = doc.documentLayout()
+            total_h = 0
+            for block in _iter_doc_blocks(doc):
+                total_h += max(fm.lineSpacing(), int(layout.blockBoundingRect(block).height()))
+            total_h += 24
+        else:
+            line_h = fm.lineSpacing()
+            lines = max(1, doc.blockCount())
+            total_h = lines * line_h + 24
+            max_line_px = max((_text_width(fm, b.text()) for b in _iter_doc_blocks(doc)), default=0)
+            if max_line_px + 28 > vp_w:
+                total_h += self.editor.horizontalScrollBar().sizeHint().height() + 4
+
+        target = max(46, min(620, total_h))
+        if self.editor.height() != target or self.editor.minimumHeight() != target:
+            self.editor.setFixedHeight(target)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self.update_height)
+
+    def _copy_to_clipboard(self) -> None:
+        QApplication.clipboard().setText(self._raw_code)
+        self._copy_reset_token += 1
+        token = self._copy_reset_token
+        self.btn_copy.setText("Skopiowano ✓")
+
+        def _restore() -> None:
+            if token == self._copy_reset_token:
+                self.btn_copy.setText("Kopiuj")
+
+        QTimer.singleShot(1400, _restore)
+
+
+class MessageBubble(QFrame):
+    def __init__(
+        self,
+        msg: ChatMessage,
+        appearance: AppearanceSettings,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._msg = msg
+        self._raw_text = msg.text
+        self._appearance = appearance
+        self._is_user = msg.role == "user"
+        self._copy_token = 0
+
+        self._rendered_blocks: list[ContentBlock] = []
+        self._block_widgets: list[QWidget] = []
+
+        self.setObjectName("UserBubble" if self._is_user else "AssistantBubble")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+
+        pad_v = 8 if appearance.bubble_compact else 11
+        pad_h = 13 if appearance.bubble_compact else 16
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setContentsMargins(pad_h, pad_v, pad_h, pad_v + 1)
+        self._root_layout.setSpacing(6 if appearance.bubble_compact else 8)
+
+        # Nagłówek wiadomości
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        self._lbl_header = QLabel()
+        self._lbl_header.setObjectName("RoleHeader")
+        self._update_header_text()
+        hdr_row.addWidget(self._lbl_header)
+        hdr_row.addStretch()
+
+        self._btn_copy_all = QPushButton("Kopiuj całość")
+        self._btn_copy_all.setObjectName("BubbleCopyBtn")
+        self._btn_copy_all.setCursor(Qt.PointingHandCursor)
+        self._btn_copy_all.clicked.connect(self._copy_all)
+        hdr_row.addWidget(self._btn_copy_all)
+        self._root_layout.addLayout(hdr_row)
+
+        if msg.images:
+            img_row = QHBoxLayout()
+            img_row.setSpacing(8)
+            for p_str in msg.images:
+                img_row.addWidget(ClickableThumb(p_str))
+            img_row.addStretch()
+            self._root_layout.addLayout(img_row)
+
+        if msg.files:
+            names = ", ".join(Path(f).name for f in msg.files)
+            files_lbl = QLabel(f"Załączone pliki: {names}")
+            files_lbl.setObjectName("FileBadge")
+            files_lbl.setWordWrap(True)
+            self._root_layout.addWidget(files_lbl)
+
+        self._content_layout = QVBoxLayout()
+        self._content_layout.setContentsMargins(0, 0, 0, 0)
+        self._content_layout.setSpacing(8)
+        self._root_layout.addLayout(self._content_layout)
+
+        self.set_text(msg.text)
+
+    @property
+    def is_user(self) -> bool:
+        return self._is_user
+
+    def _update_header_text(self) -> None:
+        who = "Ty" if self._is_user else "Gemma 3"
+        if self._appearance.show_timestamps and self._msg.timestamp:
+            self._lbl_header.setText(f"{who}  ·  {self._msg.timestamp}")
+        else:
+            self._lbl_header.setText(who)
+
+    def _make_text_label(self, md_text: str) -> QLabel:
+        lbl = QLabel()
+        lbl.setObjectName("MessageBody")
+        lbl.setWordWrap(True)
+        lbl.setOpenExternalLinks(True)
+        lbl.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        if self._is_user:
+            lbl.setTextFormat(Qt.PlainText)
+            lbl.setText(md_text)
+        else:
+            lbl.setTextFormat(Qt.RichText)
+            lbl.setText(markdown_to_html(md_text, get_palette(self._appearance)))
+        return lbl
+
+    def _clear_block_widgets_from(self, index: int) -> None:
+        while len(self._block_widgets) > index:
+            w = self._block_widgets.pop()
+            self._content_layout.removeWidget(w)
+            w.deleteLater()
+        self._rendered_blocks = self._rendered_blocks[:index]
+
+    def set_text(self, text: str) -> None:
+        self._raw_text = text
+        self._msg.text = text
+
+        if self._is_user:
+            blocks = [ContentBlock(kind="text", text=text)]
+        else:
+            blocks = parse_blocks(text)
+
+        palette = get_palette(self._appearance)
+        common = min(len(self._rendered_blocks), len(blocks))
+
+        mismatch_idx: int | None = None
+        for i in range(common):
+            old_b = self._rendered_blocks[i]
+            new_b = blocks[i]
+            if old_b == new_b:
+                continue
+            if old_b.kind != new_b.kind:
+                mismatch_idx = i
+                break
+            widget = self._block_widgets[i]
+            if new_b.kind == "code" and isinstance(widget, CodeBlockWidget):
+                widget.set_code(new_b.text, new_b.lang, new_b.closed)
+                self._rendered_blocks[i] = new_b
+            elif new_b.kind == "text" and isinstance(widget, QLabel):
+                if self._is_user:
+                    widget.setText(new_b.text)
+                else:
+                    widget.setText(markdown_to_html(new_b.text, palette))
+                self._rendered_blocks[i] = new_b
+
+        if mismatch_idx is not None:
+            self._clear_block_widgets_from(mismatch_idx)
+        elif len(blocks) < len(self._rendered_blocks):
+            self._clear_block_widgets_from(len(blocks))
+
+        for i in range(len(self._rendered_blocks), len(blocks)):
+            b = blocks[i]
+            if b.kind == "code":
+                w: QWidget = CodeBlockWidget(b.text, b.lang, self._appearance, closed=b.closed)
+            else:
+                w = self._make_text_label(b.text)
+            self._block_widgets.append(w)
+            self._rendered_blocks.append(b)
+            self._content_layout.addWidget(w)
+
+    def apply_appearance(self, appearance: AppearanceSettings) -> None:
+        self._appearance = appearance
+        pad_v = 8 if appearance.bubble_compact else 11
+        pad_h = 13 if appearance.bubble_compact else 16
+        self._root_layout.setContentsMargins(pad_h, pad_v, pad_h, pad_v + 1)
+        self._root_layout.setSpacing(6 if appearance.bubble_compact else 8)
+        self._update_header_text()
+
+        palette = get_palette(appearance)
+        for blk, widget in zip(self._rendered_blocks, self._block_widgets):
+            if blk.kind == "code" and isinstance(widget, CodeBlockWidget):
+                widget.apply_appearance(appearance)
+            elif blk.kind == "text" and isinstance(widget, QLabel):
+                if not self._is_user:
+                    widget.setText(markdown_to_html(blk.text, palette))
+
+    def refresh_code_heights(self) -> None:
+        for w in self._block_widgets:
+            if isinstance(w, CodeBlockWidget):
+                w.update_height()
+
+    def _copy_all(self) -> None:
+        QApplication.clipboard().setText(self._raw_text)
+        self._copy_token += 1
+        token = self._copy_token
+        self._btn_copy_all.setText("Skopiowano ✓")
+
+        def _restore() -> None:
+            if token == self._copy_token:
+                self._btn_copy_all.setText("Kopiuj całość")
+
+        QTimer.singleShot(1400, _restore)
+
+
+class ChatViewport(QScrollArea):
+    def __init__(self, appearance: AppearanceSettings, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._appearance = appearance
+        self.setObjectName("ChatScroll")
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        self._container = QWidget()
+        self._container.setObjectName("ChatContainer")
+        self._container.setAttribute(Qt.WA_StyledBackground, True)
+
+        self._outer_layout = QHBoxLayout(self._container)
+        self._outer_layout.setContentsMargins(16, 16, 16, 18)
+        self._outer_layout.setSpacing(0)
+
+        self._column = QWidget()
+        self._column.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._column_layout = QVBoxLayout(self._column)
+        self._column_layout.setAlignment(Qt.AlignTop)
+        self._column_layout.setSpacing(10 if appearance.bubble_compact else 14)
+        self._column_layout.setContentsMargins(0, 0, 0, 0)
+
+        self._outer_layout.addStretch(1)
+        self._outer_layout.addWidget(self._column, 10)
+        self._outer_layout.addStretch(1)
+
+        self.setWidget(self._container)
+
+        self._empty_hint: QLabel | None = None
+        self._bubbles: list[MessageBubble] = []
+        self._active_bubble: MessageBubble | None = None
+        self._active_text = ""
+
+        self._apply_column_width()
+        self.show_empty_state()
+
+    def _apply_column_width(self) -> None:
+        avail = max(320, self.viewport().width() - 36)
+        max_w = self._appearance.chat_max_width
+        if max_w and max_w > 0:
+            self._column.setMaximumWidth(max_w)
+        else:
+            self._column.setMaximumWidth(16_777_215)
+
+        user_max = int(min(avail, max_w if max_w > 0 else avail) * 0.84)
+        for b in self._bubbles:
+            if b.is_user:
+                b.setMaximumWidth(max(240, user_max))
+            else:
+                b.setMaximumWidth(16_777_215)
+            b.refresh_code_heights()
+
+    def apply_appearance(self, appearance: AppearanceSettings) -> None:
+        self._appearance = appearance
+        self._column_layout.setSpacing(10 if appearance.bubble_compact else 14)
+        for b in self._bubbles:
+            b.apply_appearance(appearance)
+        self._apply_column_width()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        pad = 12 if self.viewport().width() < 640 else 24
+        self._outer_layout.setContentsMargins(pad, 16, pad, 18)
+        self._apply_column_width()
+
+    def clear_messages(self) -> None:
+        while self._column_layout.count():
+            item = self._column_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+            elif item.layout() is not None:
+                sub = item.layout()
+                while sub.count():
+                    child = sub.takeAt(0)
+                    if child.widget() is not None:
+                        child.widget().deleteLater()
+                sub.deleteLater()
+        self._bubbles.clear()
+        self._empty_hint = None
+        self._active_bubble = None
+        self._active_text = ""
+
+    def show_empty_state(self) -> None:
+        self.clear_messages()
+        lbl = QLabel("Cześć! Napisz wiadomość, poproś o kod albo przeciągnij zdjęcia.")
+        lbl.setObjectName("EmptyHint")
+        lbl.setWordWrap(True)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setContentsMargins(20, 120, 20, 20)
+        self._empty_hint = lbl
+        self._column_layout.addWidget(lbl)
+
+    def _hide_empty_state(self) -> None:
+        if self._empty_hint is not None:
+            self._column_layout.removeWidget(self._empty_hint)
+            self._empty_hint.deleteLater()
+            self._empty_hint = None
+
+    def _is_near_bottom(self) -> bool:
+        sb = self.verticalScrollBar()
+        return (sb.maximum() - sb.value()) <= 120
+
+    def add_message(self, msg: ChatMessage) -> MessageBubble:
+        self._hide_empty_state()
+        bubble = MessageBubble(msg, self._appearance, self._column)
+        self._bubbles.append(bubble)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        if msg.role == "user":
+            row.addStretch(1)
+            row.addWidget(bubble, 5)
+        else:
+            row.addWidget(bubble, 1)
+        self._column_layout.addLayout(row)
+
+        self._apply_column_width()
+        self._scroll_bottom(force=True)
+        return bubble
+
+    def begin_assistant_stream(self) -> None:
+        msg = ChatMessage(role="assistant", text="…")
+        self._active_text = ""
+        self._active_bubble = self.add_message(msg)
+
+    def set_assistant_text(self, text: str) -> None:
+        should_scroll = self._appearance.auto_scroll and self._is_near_bottom()
+        if self._active_bubble is None:
+            self.begin_assistant_stream()
+        self._active_text = text
+        self._active_bubble.set_text(text)
+        if should_scroll:
+            self._scroll_bottom(force=True)
+
+    def append_assistant_chunk(self, chunk: str) -> None:
+        should_scroll = self._appearance.auto_scroll and self._is_near_bottom()
+        if self._active_bubble is None:
+            self.begin_assistant_stream()
+        self._active_text += chunk
+        self._active_bubble.set_text(self._active_text.lstrip())
+        if should_scroll:
+            self._scroll_bottom(force=True)
+
+    def finish_assistant_stream(self, fallback_if_empty: str = "") -> str:
+        final = self._active_text.strip() or fallback_if_empty
+        if self._active_bubble is not None:
+            self._active_bubble.set_text(final)
+            self._active_bubble.refresh_code_heights()
+        self._active_bubble = None
+        self._active_text = ""
+        if self._appearance.auto_scroll:
+            self._scroll_bottom(force=True)
+        return final
+
+    def _scroll_bottom(self, force: bool = False) -> None:
+        if not force and not self._is_near_bottom():
+            return
+
+        def _do() -> None:
+            sb = self.verticalScrollBar()
+            sb.setValue(sb.maximum())
+
+        QTimer.singleShot(0, _do)
+
+
+class AttachmentChip(QFrame):
+    removed = pyqtSignal(str, object)  # kind, Path
+
+    def __init__(self, kind: str, path: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("AttachmentChip")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(9, 3, 5, 3)
+        lay.setSpacing(6)
+
+        prefix = "IMG" if kind == "img" else "PLIK"
+        lbl = QLabel(f"{prefix}: {path.name}")
+        lbl.setObjectName("ChipLabel")
+        lbl.setToolTip(str(path))
+        btn = QPushButton("×")
+        btn.setObjectName("ChipRemoveBtn")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.clicked.connect(lambda: self.removed.emit(kind, path))
+
+        lay.addWidget(lbl)
+        lay.addWidget(btn)
+
+
+class ComposerBox(QFrame):
+    send_requested = pyqtSignal(str, list, list)  # prompt, images, extra_files
+    cancel_requested = pyqtSignal()
+
+    def __init__(self, image_exts: list[str] | set[str] | None = None, text_exts: list[str] | set[str] | None = None, parent: QWidget | None = None,) -> None:
+        super().__init__(parent)
+        self.setObjectName("ComposerBox")
+        self.setAcceptDrops(True)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self._image_exts: set[str] = set()
+        self._text_exts: set[str] = set()
+        self.set_supported_exts(
+            image_exts if image_exts is not None else SUPPORTED_IMAGE_EXTS,
+            text_exts if text_exts is not None else SUPPORTED_TEXT_EXTS,
+        )
+        self._images: list[Path] = []
+        self._files: list[Path] = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(8)
+
+        self.chip_scroll = QScrollArea()
+        self.chip_scroll.setObjectName("ChipScroll")
+        self.chip_scroll.setWidgetResizable(True)
+        self.chip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.chip_scroll.setFixedHeight(38)
+        self.chip_scroll.hide()
+
+        self.chip_container = QWidget()
+        self.chip_container.setObjectName("ChipContainer")
+        self.chip_container.setAttribute(Qt.WA_StyledBackground, True)
+        self.chips_layout = QHBoxLayout(self.chip_container)
+        self.chips_layout.setContentsMargins(0, 0, 0, 0)
+        self.chips_layout.setSpacing(6)
+        self.chips_layout.addStretch()
+        self.chip_scroll.setWidget(self.chip_container)
+        layout.addWidget(self.chip_scroll)
+
+        self.input_edit = QTextEdit()
+        self.input_edit.setObjectName("PromptInput")
+        self.input_edit.setAcceptDrops(False)
+        self.input_edit.setPlaceholderText(
+            "Zapytaj Gemmę… (Enter = wyślij, Shift+Enter = nowa linia, przeciągnij zdjęcia lub pliki)"
+        )
+        self.input_edit.setMinimumHeight(52)
+        self.input_edit.setMaximumHeight(180)
+        self.input_edit.setFixedHeight(62)
+        self.input_edit.textChanged.connect(self._auto_resize_input)
+        self.input_edit.installEventFilter(self)
+        layout.addWidget(self.input_edit)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.btn_img = QPushButton("+ Zdjęcie")
+        self.btn_img.setObjectName("GhostBtn")
+        self.btn_file = QPushButton("+ Plik")
+        self.btn_file.setObjectName("GhostBtn")
+        self.btn_send = QPushButton("Wyślij")
+        self.btn_send.setObjectName("PrimaryBtn")
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setObjectName("StopBtn")
+        self.btn_stop.hide()
+
+        for b in (self.btn_img, self.btn_file, self.btn_send, self.btn_stop):
+            b.setCursor(Qt.PointingHandCursor)
+
+        self.btn_img.clicked.connect(self._pick_images)
+        self.btn_file.clicked.connect(self._pick_files)
+        self.btn_send.clicked.connect(self._emit_send)
+        self.btn_stop.clicked.connect(self.cancel_requested.emit)
+
+        bottom.addWidget(self.btn_img)
+        bottom.addWidget(self.btn_file)
+        bottom.addStretch()
+        bottom.addWidget(self.btn_stop)
+        bottom.addWidget(self.btn_send)
+        layout.addLayout(bottom)
+
+    def _auto_resize_input(self) -> None:
+        doc_h = int(self.input_edit.document().size().height()) + 14
+        target = max(56, min(180, doc_h))
+        if self.input_edit.height() != target:
+            self.input_edit.setFixedHeight(target)
+
+    def set_running(self, running: bool) -> None:
+        self.btn_send.setVisible(not running)
+        self.btn_stop.setVisible(running)
+        self.btn_img.setEnabled(not running)
+        self.btn_file.setEnabled(not running)
+        self.input_edit.setReadOnly(running)
+
+    def clear_attachments(self) -> None:
+        self._images.clear()
+        self._files.clear()
+        self._refresh_chips()
+
+    def set_supported_exts(
+            self,
+            image_exts: list[str] | set[str],
+            text_exts: list[str] | set[str],
+    ) -> None:
+        self._image_exts = {
+            (e if e.startswith(".") else f".{e}").lower()
+            for e in image_exts
+            if str(e).strip()
+        }
+        self._text_exts = {
+            (e if e.startswith(".") else f".{e}").lower()
+            for e in text_exts
+            if str(e).strip()
+        }
+
+    def add_paths(self, paths: list[Path]) -> None:
+        for raw in paths:
+            p = raw.resolve()
+            if not p.is_file():
+                continue
+            if p.suffix.lower() in self._image_exts:
+                if p not in self._images:
+                    self._images.append(p)
+            else:
+                if p not in self._files:
+                    self._files.append(p)
+        self._refresh_chips()
+
+    def _pick_images(self) -> None:
+        patterns = " ".join(f"*{ext}" for ext in sorted(self._image_exts)) or "*.*"
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Wybierz zdjęcia",
+            "",
+            f"Obrazy ({patterns});;Wszystkie pliki (*.*)",
+        )
+        if files:
+            self.add_paths([Path(f) for f in files])
+
+    def _pick_files(self) -> None:
+        patterns = " ".join(f"*{ext}" for ext in sorted(self._text_exts))
+        flt = (
+            f"Wszystkie pliki (*.*);;Dokumenty z ustawień ({patterns})"
+            if patterns
+            else "Wszystkie pliki (*.*)"
+        )
+        files, _ = QFileDialog.getOpenFileNames(self, "Wybierz pliki", "", flt)
+        if files:
+            self.add_paths([Path(f) for f in files])
+
+    def add_paths(self, paths: list[Path]) -> None:
+        for raw in paths:
+            p = raw.resolve()
+            if not p.is_file():
+                continue
+            if p.suffix.lower() in SUPPORTED_IMAGE_EXTS:
+                if p not in self._images:
+                    self._images.append(p)
+            else:
+                if p not in self._files:
+                    self._files.append(p)
+        self._refresh_chips()
+
+    def _remove_attachment(self, kind: str, path: Path) -> None:
+        if kind == "img" and path in self._images:
+            self._images.remove(path)
+        elif kind == "file" and path in self._files:
+            self._files.remove(path)
+        self._refresh_chips()
+
+    def _refresh_chips(self) -> None:
+        while self.chips_layout.count():
+            item = self.chips_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+        has_any = bool(self._images or self._files)
+        for p in self._images:
+            chip = AttachmentChip("img", p)
+            chip.removed.connect(self._remove_attachment)
+            self.chips_layout.addWidget(chip)
+        for p in self._files:
+            chip = AttachmentChip("file", p)
+            chip.removed.connect(self._remove_attachment)
+            self.chips_layout.addWidget(chip)
+        self.chips_layout.addStretch()
+        self.chip_scroll.setVisible(has_any)
+
+    def _pick_images(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Wybierz zdjęcia",
+            "",
+            "Obrazy (*.png *.jpg *.jpeg *.webp *.bmp);;Wszystkie pliki (*.*)",
+        )
+        if files:
+            self.add_paths([Path(f) for f in files])
+
+    def _pick_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "Wybierz pliki", "", "Wszystkie pliki (*.*)")
+        if files:
+            self.add_paths([Path(f) for f in files])
+
+    def _emit_send(self) -> None:
+        prompt = self.input_edit.toPlainText().strip()
+        if not prompt and not self._images and not self._files:
+            return
+        imgs = list(self._images)
+        files = list(self._files)
+        self.input_edit.clear()
+        self.clear_attachments()
+        fallback = "Opisz załączony obraz." if imgs else "Przeanalizuj załączony plik."
+        self.send_requested.emit(prompt or fallback, imgs, files)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.input_edit and event.type() == QEvent.KeyPress:
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
+                if self.btn_send.isVisible():
+                    self._emit_send()
+                return True
+        return super().eventFilter(obj, event)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        paths = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.add_paths(paths)

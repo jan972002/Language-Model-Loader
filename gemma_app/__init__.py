@@ -1,0 +1,1 @@
+"""Pakiet aplikacji dla lokalnego Gemma 3"""

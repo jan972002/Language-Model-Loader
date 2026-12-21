@@ -1,0 +1,1005 @@
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+from PyQt5.QtCore import Qt, QUrl
+from PyQt5.QtGui import QDesktopServices, QFont, QKeySequence, QTextCursor
+from PyQt5.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QShortcut,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config import (
+    AppearanceSettings,
+    FilesAndLimitsConfig,
+    InferenceConfig,
+    PythonToolsConfig,
+    SettingsManager,
+)
+from .python_tools import (
+    ExecutionReport,
+    ToolAction,
+    ToolExecutionWorker,
+    extract_fallback_python_blocks,
+    format_feedback_prompt,
+    is_executable_ext,
+    parse_tool_actions,
+    save_direct_file,
+)
+from .runner import LlamaProcessRunner
+from .settings_page import SettingsPage
+from .storage import ChatMessage, Conversation, SessionStore
+from .theme import build_qss
+from .widgets import ChatViewport, ComposerBox
+
+
+def _fmt_size(path: Path) -> str:
+    try:
+        n = path.stat().st_size
+    except OSError:
+        return ""
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+class MainWindow(QMainWindow):
+    _TAB_CHAT = 0
+    _TAB_SETTINGS = 1
+    _TAB_LOGS = 2
+
+    def __init__(
+        self,
+        settings_mgr: SettingsManager,
+        cfg: InferenceConfig,
+        appearance: AppearanceSettings,
+        files_cfg: FilesAndLimitsConfig,
+        py_cfg: PythonToolsConfig,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle("Gemma 3 Desktop Agent")
+        self.setMinimumSize(720, 520)
+
+        self.settings_mgr = settings_mgr
+        self.cfg = cfg
+        self.appearance = appearance
+        self.files_cfg = files_cfg
+        self.py_cfg = py_cfg
+        self.store = SessionStore(self.files_cfg.sessions_dir)
+        self.runner = LlamaProcessRunner(self)
+
+        self._tool_worker: ToolExecutionWorker | None = None
+        self._tool_conv_id: str | None = None
+        self._pending_actions: list[ToolAction] = []
+        self._fallback_actions: list[ToolAction] = []
+        self._generated_files: list[Path] = []
+        self._auto_steps_used = 0
+        self._shutting_down = False
+
+        self._conversations: list[Conversation] = self.store.list_conversations()
+        self.current_conv: Conversation = (
+            self._conversations[0] if self._conversations else self.store.create_conversation()
+        )
+
+        self._build_ui()
+        self._connect_signals()
+        self._setup_shortcuts()
+        self._refresh_sidebar()
+        self._load_conversation(self.current_conv)
+        self._refresh_output_dir_count()
+        self._refresh_tool_panel()
+
+        self.resize(max(720, appearance.window_width), max(520, appearance.window_height))
+        if appearance.window_maximized:
+            self.showMaximized()
+        self._apply_sidebar_visibility(appearance.show_sidebar)
+        self._update_responsive_topbar()
+
+    def _build_ui(self) -> None:
+        root = QWidget(self)
+        self.setCentralWidget(root)
+        main_layout = QHBoxLayout(root)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        self.h_splitter = QSplitter(Qt.Horizontal)
+        self.h_splitter.setChildrenCollapsible(False)
+
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("Sidebar")
+        self.sidebar.setMinimumWidth(190)
+        self.sidebar.setMaximumWidth(460)
+        side_lay = QVBoxLayout(self.sidebar)
+        side_lay.setContentsMargins(12, 14, 12, 12)
+        side_lay.setSpacing(10)
+
+        brand = QLabel("GEMMA 3 · LOCAL")
+        brand.setObjectName("AppBrand")
+        side_lay.addWidget(brand)
+
+        self.btn_new_chat = QPushButton("+  Nowy czat")
+        self.btn_new_chat.setObjectName("NewChatBtn")
+        self.btn_new_chat.setCursor(Qt.PointingHandCursor)
+        side_lay.addWidget(self.btn_new_chat)
+
+        self.conv_list = QListWidget()
+        self.conv_list.setObjectName("ConvList")
+        side_lay.addWidget(self.conv_list, 1)
+
+        self.btn_del_chat = QPushButton("Usuń zaznaczony czat")
+        self.btn_del_chat.setObjectName("DangerBtn")
+        self.btn_del_chat.setCursor(Qt.PointingHandCursor)
+        side_lay.addWidget(self.btn_del_chat)
+
+        self.h_splitter.addWidget(self.sidebar)
+
+        right_panel = QWidget()
+        right_lay = QVBoxLayout(right_panel)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(0)
+
+        topbar = QFrame()
+        topbar.setObjectName("TopBar")
+        top_lay = QHBoxLayout(topbar)
+        top_lay.setContentsMargins(16, 10, 16, 10)
+        top_lay.setSpacing(10)
+
+        self.btn_toggle_sidebar = QPushButton("☰")
+        self.btn_toggle_sidebar.setObjectName("GhostBtn")
+        self.btn_toggle_sidebar.setToolTip("Pokaż / ukryj listę rozmów (Ctrl+B)")
+        self.btn_toggle_sidebar.setFixedWidth(36)
+        self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
+        top_lay.addWidget(self.btn_toggle_sidebar)
+
+        self.lbl_title = QLabel("Nowy czat")
+        self.lbl_title.setObjectName("HeaderTitle")
+        self.lbl_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_title.setMinimumWidth(0)
+        top_lay.addWidget(self.lbl_title, 1)
+
+        self.lbl_model_badge = QLabel(self.cfg.model_path.name)
+        self.lbl_model_badge.setObjectName("ModelBadge")
+        top_lay.addWidget(self.lbl_model_badge)
+
+        tab_strip = QFrame()
+        tab_strip.setObjectName("NavTabStrip")
+        strip_lay = QHBoxLayout(tab_strip)
+        strip_lay.setContentsMargins(3, 3, 3, 3)
+        strip_lay.setSpacing(3)
+
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+
+        self.tab_btn_chat = QPushButton("Czat")
+        self.tab_btn_settings = QPushButton("Ustawienia")
+        self.tab_btn_logs = QPushButton("Logi")
+
+        for idx, btn in enumerate((self.tab_btn_chat, self.tab_btn_settings, self.tab_btn_logs)):
+            btn.setObjectName("NavTabBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            self.nav_group.addButton(btn, idx)
+            strip_lay.addWidget(btn)
+        self.tab_btn_chat.setChecked(True)
+        top_lay.addWidget(tab_strip)
+
+        right_lay.addWidget(topbar)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_chat_page())
+        self.settings_page = SettingsPage(
+            cfg=self.cfg,
+            appearance=self.appearance,
+            files_cfg=self.files_cfg,
+            py_cfg=self.py_cfg,
+            settings_path=self.settings_mgr.path,
+            get_window_metrics=self._current_window_metrics,
+        )
+        self.stack.addWidget(self.settings_page)
+        self.stack.addWidget(self._build_logs_page())
+        right_lay.addWidget(self.stack, 1)
+
+        self.h_splitter.addWidget(right_panel)
+        self.h_splitter.setStretchFactor(0, 0)
+        self.h_splitter.setStretchFactor(1, 1)
+        sw = max(190, min(460, self.appearance.sidebar_width))
+        self.h_splitter.setSizes([sw, max(480, self.appearance.window_width - sw)])
+
+        main_layout.addWidget(self.h_splitter)
+
+    def _build_chat_page(self) -> QFrame:
+        chat_area = QFrame()
+        chat_area.setObjectName("ChatArea")
+        chat_lay = QVBoxLayout(chat_area)
+        chat_lay.setContentsMargins(0, 0, 0, 12)
+        chat_lay.setSpacing(8)
+
+        self.viewport = ChatViewport(self.appearance)
+        chat_lay.addWidget(self.viewport, 1)
+
+        # Kompaktowy pasek narzędzi Python i gotowych plików (chowa się, gdy pusty)
+        self.tool_panel = QFrame()
+        self.tool_panel.setFrameShape(QFrame.StyledPanel)
+        tp_lay = QVBoxLayout(self.tool_panel)
+        tp_lay.setContentsMargins(12, 8, 12, 8)
+        tp_lay.setSpacing(6)
+
+        # Wiersz akcji do zatwierdzenia / statusu wykonania
+        self._pending_row = QWidget()
+        p_lay = QHBoxLayout(self._pending_row)
+        p_lay.setContentsMargins(0, 0, 0, 0)
+        p_lay.setSpacing(6)
+        self.lbl_pending = QLabel("")
+        self.lbl_pending.setObjectName("SectionHint")
+        self.lbl_pending.setWordWrap(True)
+        self.btn_preview_tools = QPushButton("Podgląd")
+        self.btn_preview_tools.setObjectName("GhostBtn")
+        self.btn_run_tools = QPushButton("Wykonaj")
+        self.btn_run_tools.setObjectName("PrimaryBtn")
+        self.btn_cancel_tools = QPushButton("Odrzuć")
+        self.btn_cancel_tools.setObjectName("DangerBtn")
+        for b in (self.btn_preview_tools, self.btn_run_tools, self.btn_cancel_tools):
+            b.setCursor(Qt.PointingHandCursor)
+        p_lay.addWidget(self.lbl_pending, 1)
+        p_lay.addWidget(self.btn_preview_tools)
+        p_lay.addWidget(self.btn_run_tools)
+        p_lay.addWidget(self.btn_cancel_tools)
+        tp_lay.addWidget(self._pending_row)
+
+        # Dyskretny przycisk dla zwykłych bloków ```python (gdy model zapomni dopisku -run)
+        self._fallback_row = QWidget()
+        fb_lay = QHBoxLayout(self._fallback_row)
+        fb_lay.setContentsMargins(0, 0, 0, 0)
+        fb_lay.setSpacing(6)
+        lbl_fb = QLabel("W odpowiedzi wykryto zwykły blok ```python.")
+        lbl_fb.setObjectName("SectionHint")
+        self.btn_run_fallback = QPushButton("▶ Uruchom w Pythonie")
+        self.btn_run_fallback.setObjectName("GhostBtn")
+        self.btn_run_fallback.setCursor(Qt.PointingHandCursor)
+        fb_lay.addWidget(lbl_fb, 1)
+        fb_lay.addWidget(self.btn_run_fallback)
+        tp_lay.addWidget(self._fallback_row)
+
+        # Lista wygenerowanych plików do pobrania / otwarcia
+        self._files_row = QWidget()
+        fr_lay = QHBoxLayout(self._files_row)
+        fr_lay.setContentsMargins(0, 0, 0, 0)
+        fr_lay.setSpacing(6)
+        lbl_files = QLabel("Gotowe pliki:")
+        lbl_files.setObjectName("SectionHint")
+        fr_lay.addWidget(lbl_files)
+
+        self._files_scroll = QScrollArea()
+        self._files_scroll.setWidgetResizable(True)
+        self._files_scroll.setFrameShape(QFrame.NoFrame)
+        self._files_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._files_scroll.setFixedHeight(36)
+        self._files_inner = QWidget()
+        self._files_inner_lay = QHBoxLayout(self._files_inner)
+        self._files_inner_lay.setContentsMargins(0, 0, 0, 0)
+        self._files_inner_lay.setSpacing(6)
+        self._files_scroll.setWidget(self._files_inner)
+        fr_lay.addWidget(self._files_scroll, 1)
+
+        self.btn_clear_file_chips = QPushButton("Ukryj")
+        self.btn_clear_file_chips.setObjectName("GhostBtn")
+        self.btn_clear_file_chips.setCursor(Qt.PointingHandCursor)
+        fr_lay.addWidget(self.btn_clear_file_chips)
+        tp_lay.addWidget(self._files_row)
+
+        tool_wrap = QHBoxLayout()
+        tool_wrap.setContentsMargins(20, 0, 20, 0)
+        tool_wrap.addStretch(1)
+        tool_wrap.addWidget(self.tool_panel, 10)
+        tool_wrap.addStretch(1)
+        chat_lay.addLayout(tool_wrap)
+
+        composer_wrap = QHBoxLayout()
+        composer_wrap.setContentsMargins(20, 0, 20, 0)
+        composer_wrap.addStretch(1)
+        self.composer = ComposerBox(
+            image_exts=self.files_cfg.supported_image_exts,
+            text_exts=self.files_cfg.supported_text_exts,
+        )
+        self._apply_composer_width()
+        composer_wrap.addWidget(self.composer, 10)
+        composer_wrap.addStretch(1)
+        chat_lay.addLayout(composer_wrap)
+
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(24, 0, 24, 0)
+        self.lbl_status = QLabel("Gotowy (pierwsza wiadomość załaduje model do VRAM)")
+        self.lbl_status.setObjectName("StatusLabel")
+        status_row.addWidget(self.lbl_status)
+        status_row.addStretch()
+
+        self.btn_open_outputs = QPushButton("📂 Pliki (0)")
+        self.btn_open_outputs.setObjectName("GhostBtn")
+        self.btn_open_outputs.setCursor(Qt.PointingHandCursor)
+        self.btn_open_outputs.setToolTip("Otwórz folder wyjściowy z wygenerowanymi plikami")
+        status_row.addWidget(self.btn_open_outputs)
+
+        chat_lay.addLayout(status_row)
+        return chat_area
+
+    def _build_logs_page(self) -> QFrame:
+        log_page = QFrame()
+        log_page.setObjectName("LogPage")
+        lay = QVBoxLayout(log_page)
+        lay.setContentsMargins(20, 14, 20, 16)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        lbl = QLabel("Logi procesu (stderr / chat-mode / Python)")
+        lbl.setObjectName("HeaderTitle")
+        hdr.addWidget(lbl)
+        hdr.addStretch()
+        self.btn_clear_logs = QPushButton("Wyczyść logi")
+        self.btn_clear_logs.setObjectName("GhostBtn")
+        self.btn_clear_logs.setCursor(Qt.PointingHandCursor)
+        hdr.addWidget(self.btn_clear_logs)
+        lay.addLayout(hdr)
+
+        self.txt_logs = QPlainTextEdit()
+        self.txt_logs.setObjectName("LogBox")
+        self.txt_logs.setReadOnly(True)
+        lay.addWidget(self.txt_logs, 1)
+        return log_page
+
+    def _connect_signals(self) -> None:
+        self.btn_toggle_sidebar.clicked.connect(self._toggle_sidebar)
+        self.btn_new_chat.clicked.connect(self._create_new_chat)
+        self.btn_del_chat.clicked.connect(self._delete_current_chat)
+        self.conv_list.currentItemChanged.connect(self._on_conv_selected)
+        self.nav_group.buttonClicked[int].connect(self._switch_tab)
+
+        self.settings_page.settings_applied.connect(self._on_settings_applied)
+        self.btn_clear_logs.clicked.connect(self.txt_logs.clear)
+
+        self.btn_preview_tools.clicked.connect(self._preview_pending_actions)
+        self.btn_run_tools.clicked.connect(self._execute_pending_actions)
+        self.btn_cancel_tools.clicked.connect(self._cancel_or_dismiss_tools)
+        self.btn_run_fallback.clicked.connect(self._execute_fallback_actions)
+        self.btn_clear_file_chips.clicked.connect(self._clear_file_chips)
+        self.btn_open_outputs.clicked.connect(self._open_outputs_folder)
+
+        self.composer.send_requested.connect(self._on_send)
+        self.composer.cancel_requested.connect(self.runner.cancel)
+
+        self.runner.assistant_text_updated.connect(self.viewport.set_assistant_text)
+        self.runner.stderr_chunk.connect(self._on_stderr)
+        self.runner.status_changed.connect(self.lbl_status.setText)
+        self.runner.turn_finished.connect(self._on_turn_finished)
+        self.runner.validation_failed.connect(lambda m: QMessageBox.warning(self, "Błąd konfiguracji", m))
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+N"), self, activated=self._create_new_chat)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_sidebar)
+        QShortcut(QKeySequence("Ctrl+,"), self, activated=lambda: self._switch_tab(self._TAB_SETTINGS))
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=lambda: self._switch_tab(self._TAB_LOGS))
+
+    def _current_window_metrics(self) -> tuple[int, int, bool, int, bool]:
+        win_max = self.isMaximized()
+        if win_max:
+            ng = self.normalGeometry()
+            win_w = ng.width() if ng.width() >= 720 else self.appearance.window_width
+            win_h = ng.height() if ng.height() >= 520 else self.appearance.window_height
+        else:
+            win_w = self.width()
+            win_h = self.height()
+
+        show_side = self.sidebar.isVisible()
+        side_w = self.appearance.sidebar_width
+        if show_side:
+            sizes = self.h_splitter.sizes()
+            if sizes and sizes[0] >= 190:
+                side_w = sizes[0]
+        return win_w, win_h, win_max, side_w, show_side
+
+    def _sync_window_metrics_to_appearance(self) -> None:
+        win_w, win_h, win_max, side_w, show_side = self._current_window_metrics()
+        self.appearance.window_width = win_w
+        self.appearance.window_height = win_h
+        self.appearance.window_maximized = win_max
+        self.appearance.sidebar_width = side_w
+        self.appearance.show_sidebar = show_side
+
+    def _switch_tab(self, index: int) -> None:
+        if index == self._TAB_SETTINGS and self.stack.currentIndex() != self._TAB_SETTINGS:
+            self._sync_window_metrics_to_appearance()
+            self.settings_page.load_settings(self.cfg, self.appearance, self.files_cfg, self.py_cfg)
+        self.stack.setCurrentIndex(index)
+        btn = self.nav_group.button(index)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+
+    def _apply_composer_width(self) -> None:
+        if self.appearance.chat_max_width > 0:
+            self.composer.setMaximumWidth(self.appearance.chat_max_width)
+            self.tool_panel.setMaximumWidth(self.appearance.chat_max_width)
+        else:
+            self.composer.setMaximumWidth(16_777_215)
+            self.tool_panel.setMaximumWidth(16_777_215)
+
+    def _apply_sidebar_visibility(self, visible: bool) -> None:
+        self.sidebar.setVisible(visible)
+        self.appearance.show_sidebar = visible
+
+    def _toggle_sidebar(self) -> None:
+        if self.sidebar.isVisible():
+            sizes = self.h_splitter.sizes()
+            if sizes and sizes[0] >= 190:
+                self.appearance.sidebar_width = sizes[0]
+            self._apply_sidebar_visibility(False)
+        else:
+            self._apply_sidebar_visibility(True)
+            sw = max(190, min(460, self.appearance.sidebar_width))
+            total = max(self.width(), 720)
+            self.h_splitter.setSizes([sw, max(320, total - sw)])
+
+    def _update_responsive_topbar(self) -> None:
+        self.lbl_model_badge.setVisible(self.width() >= 960)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_responsive_topbar()
+
+    def _on_settings_applied(
+        self,
+        new_cfg: InferenceConfig,
+        new_app: AppearanceSettings,
+        new_files: FilesAndLimitsConfig,
+        new_py: PythonToolsConfig,
+        return_to_chat: bool,
+    ) -> None:
+        old_app = self.appearance
+        old_py = self.py_cfg
+        old_sessions = self.files_cfg.sessions_dir.resolve()
+        new_sessions = new_files.sessions_dir.resolve()
+
+        try:
+            new_files.sessions_dir.mkdir(parents=True, exist_ok=True)
+            new_files.temp_media_dir.mkdir(parents=True, exist_ok=True)
+            if new_py.enabled:
+                new_py.output_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "Nieprawidłowy folder", f"Nie można utworzyć folderu roboczego:\n{exc}")
+            return
+
+        sessions_changed = old_sessions != new_sessions
+        if sessions_changed and (self.runner.is_running or self._tool_worker is not None):
+            QMessageBox.warning(
+                self,
+                "Praca w toku",
+                "Zatrzymaj bieżącą odpowiedź/skrypt przed zmianą folderu sesji.",
+            )
+            return
+
+        self.cfg = new_cfg
+        self.appearance = new_app
+        self.files_cfg = new_files
+        self.py_cfg = new_py
+        self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg)
+
+        app_instance = QApplication.instance()
+        if app_instance is not None:
+            app_instance.setStyleSheet(build_qss(self.appearance))
+
+        self.lbl_model_badge.setText(self.cfg.model_path.name)
+        self.composer.set_supported_exts(
+            self.files_cfg.supported_image_exts,
+            self.files_cfg.supported_text_exts,
+        )
+        self._apply_composer_width()
+        self.viewport.apply_appearance(self.appearance)
+        self.settings_page.update_preview(self.appearance)
+
+        if (
+            old_py.enabled != new_py.enabled
+            or old_py.extra_instruction != new_py.extra_instruction
+            or old_py.output_dir.resolve() != new_py.output_dir.resolve()
+        ):
+            self.runner.mark_needs_clear()
+
+        if (
+            old_app.show_sidebar != new_app.show_sidebar
+            or old_app.sidebar_width != new_app.sidebar_width
+        ):
+            self._apply_sidebar_visibility(new_app.show_sidebar)
+            if new_app.show_sidebar:
+                sw = max(190, min(460, new_app.sidebar_width))
+                self.h_splitter.setSizes([sw, max(320, self.width() - sw)])
+
+        if old_app.window_maximized != new_app.window_maximized:
+            if new_app.window_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+                self.resize(max(720, new_app.window_width), max(520, new_app.window_height))
+        elif (
+            not new_app.window_maximized
+            and (old_app.window_width != new_app.window_width or old_app.window_height != new_app.window_height)
+        ):
+            self.resize(max(720, new_app.window_width), max(520, new_app.window_height))
+
+        if sessions_changed:
+            self.store = SessionStore(self.files_cfg.sessions_dir)
+            convs = self.store.list_conversations()
+            self.current_conv = convs[0] if convs else self.store.create_conversation("Nowy czat")
+            self.runner.mark_needs_clear()
+            self._refresh_sidebar()
+            self._load_conversation(self.current_conv)
+
+        self._refresh_output_dir_count()
+        self._refresh_tool_panel()
+        self.lbl_status.setText("Zapisano wszystkie ustawienia do settings.json")
+
+        if return_to_chat:
+            self._switch_tab(self._TAB_CHAT)
+
+    def _refresh_sidebar(self) -> None:
+        self._conversations = self.store.list_conversations()
+        self.conv_list.blockSignals(True)
+        self.conv_list.clear()
+        selected_row = 0
+        for idx, c in enumerate(self._conversations):
+            item = QListWidgetItem(c.title)
+            item.setData(Qt.UserRole, c.id)
+            item.setToolTip(c.title)
+            self.conv_list.addItem(item)
+            if c.id == self.current_conv.id:
+                selected_row = idx
+        if self._conversations:
+            self.conv_list.setCurrentRow(selected_row)
+        self.conv_list.blockSignals(False)
+
+    def _load_conversation(self, conv: Conversation) -> None:
+        self.current_conv = conv
+        self.lbl_title.setText(conv.title)
+        self._pending_actions.clear()
+        self._fallback_actions.clear()
+        self._refresh_tool_panel()
+        self.viewport.clear_messages()
+        if not conv.messages:
+            self.viewport.show_empty_state()
+            return
+        for m in conv.messages:
+            self.viewport.add_message(m)
+
+    def _on_conv_selected(self, current: QListWidgetItem | None, _prev) -> None:
+        if current is None:
+            return
+        if self.runner.is_running or self._tool_worker is not None:
+            self._select_current_in_sidebar()
+            return
+        cid = current.data(Qt.UserRole)
+        for c in self._conversations:
+            if c.id == cid:
+                self._load_conversation(c)
+                if self.stack.currentIndex() != self._TAB_CHAT:
+                    self._switch_tab(self._TAB_CHAT)
+                break
+
+    def _select_current_in_sidebar(self) -> None:
+        self.conv_list.blockSignals(True)
+        for idx in range(self.conv_list.count()):
+            if self.conv_list.item(idx).data(Qt.UserRole) == self.current_conv.id:
+                self.conv_list.setCurrentRow(idx)
+                break
+        self.conv_list.blockSignals(False)
+
+    def _create_new_chat(self) -> None:
+        if self.runner.is_running or self._tool_worker is not None:
+            QMessageBox.information(self, "Praca w toku", "Poczekaj na zakończenie odpowiedzi/skryptu przed zmianą czatu.")
+            return
+        conv = self.store.create_conversation("Nowy czat")
+        self.current_conv = conv
+        self.runner.mark_needs_clear()
+        self._refresh_sidebar()
+        self._load_conversation(conv)
+        self._switch_tab(self._TAB_CHAT)
+
+    def _delete_current_chat(self) -> None:
+        if self.runner.is_running or self._tool_worker is not None:
+            return
+        self.store.delete(self.current_conv.id)
+        convs = self.store.list_conversations()
+        self.current_conv = convs[0] if convs else self.store.create_conversation("Nowy czat")
+        self.runner.mark_needs_clear()
+        self._refresh_sidebar()
+        self._load_conversation(self.current_conv)
+
+    def _recent_tool_input_files(
+        self,
+        current_images: list[Path],
+        current_files: list[Path],
+    ) -> list[Path]:
+        candidates: list[Path] = [*current_files, *current_images]
+        for msg in reversed(self.current_conv.messages[-4:]):
+            candidates.extend(Path(p) for p in msg.files)
+            candidates.extend(Path(p) for p in msg.images)
+
+        seen: set[Path] = set()
+        out: list[Path] = []
+        for p in candidates:
+            try:
+                rp = p.resolve()
+            except OSError:
+                continue
+            if rp.is_file() and rp not in seen:
+                seen.add(rp)
+                out.append(rp)
+                if len(out) >= 6:
+                    break
+        return out
+
+    def _on_send(self, prompt: str, images: list[Path], files: list[Path]) -> None:
+        if self._tool_worker is not None:
+            QMessageBox.information(self, "Python pracuje", "Poczekaj na zakończenie wykonywania skryptu lub zatrzymaj go.")
+            return
+        self._auto_steps_used = 0
+        self._pending_actions.clear()
+        self._fallback_actions.clear()
+        self._refresh_tool_panel()
+        self._send_turn(prompt, images, files)
+
+    def _send_turn(self, prompt: str, images: list[Path], files: list[Path]) -> None:
+        errors = self.runner.validate(self.cfg, images)
+        if errors:
+            QMessageBox.warning(self, "Błąd konfiguracji", "\n\n".join(errors))
+            return
+
+        history_snapshot = list(self.current_conv.messages)
+        tool_inputs = self._recent_tool_input_files(images, files) if self.py_cfg.enabled else []
+
+        user_msg = ChatMessage(
+            role="user",
+            text=prompt,
+            images=[str(p) for p in images],
+            files=[str(p) for p in files],
+        )
+
+        self.current_conv.messages.append(user_msg)
+        if self.current_conv.title == "Nowy czat":
+            clean = " ".join(prompt.split())
+            self.current_conv.title = (clean[:36] + "…") if len(clean) > 36 else clean
+            self.lbl_title.setText(self.current_conv.title)
+
+        self.store.save(self.current_conv)
+        self._refresh_sidebar()
+
+        self.viewport.add_message(user_msg)
+        self.viewport.begin_assistant_stream()
+        self.composer.set_running(True)
+
+        ok = self.runner.start_turn(
+            cfg=self.cfg,
+            conv_id=self.current_conv.id,
+            history=history_snapshot,
+            user_prompt=prompt,
+            image_paths=images,
+            extra_files=files,
+            files_cfg=self.files_cfg,
+            py_cfg=self.py_cfg,
+            tool_input_files=tool_inputs,
+        )
+        if not ok:
+            self.current_conv.messages.pop()
+            self.store.save(self.current_conv)
+            self.viewport.finish_assistant_stream("(nie udało się uruchomić procesu)")
+            self.composer.set_running(False)
+
+    def _on_stderr(self, chunk: str) -> None:
+        self.txt_logs.moveCursor(QTextCursor.End)
+        self.txt_logs.insertPlainText(chunk)
+        self.txt_logs.ensureCursorVisible()
+
+    def _on_turn_finished(self, text: str, ok: bool, status_label: str) -> None:
+        self.composer.set_running(False)
+        self.lbl_status.setText(status_label)
+        final_text = text.strip() or "(brak odpowiedzi)"
+        self.viewport.set_assistant_text(final_text)
+        self.viewport.finish_assistant_stream(fallback_if_empty=final_text)
+
+        self.current_conv.messages.append(ChatMessage(role="assistant", text=final_text))
+        self.store.save(self.current_conv)
+
+        if not ok:
+            self._switch_tab(self._TAB_LOGS)
+            return
+
+        if not self.py_cfg.enabled:
+            return
+
+        actions = parse_tool_actions(final_text)
+        if not actions:
+            self._pending_actions.clear()
+            self._fallback_actions = extract_fallback_python_blocks(final_text)
+            self._refresh_tool_panel()
+            return
+
+        self._fallback_actions.clear()
+        py_auto: list[ToolAction] = []
+        manual_queue: list[ToolAction] = []
+        saved_now: list[Path] = []
+        save_errors: list[str] = []
+
+        for act in actions:
+            if act.kind == "file" and self.py_cfg.auto_save_files and not is_executable_ext(act.filename):
+                s_ok, target, err = save_direct_file(act, self.py_cfg.output_dir, self.py_cfg.max_file_write_bytes)
+                if s_ok and target is not None:
+                    saved_now.append(target)
+                    self._on_stderr(f"[python-tools] Auto-zapisano plik: {target}\n")
+                else:
+                    save_errors.append(err)
+                    self._on_stderr(f"[python-tools] BŁĄD auto-zapisu: {err}\n")
+            elif act.kind == "python" and self.py_cfg.auto_run and self._auto_steps_used < self.py_cfg.max_auto_steps:
+                py_auto.append(act)
+            else:
+                manual_queue.append(act)
+
+        if saved_now:
+            self._merge_generated_files(saved_now)
+            self.lbl_status.setText(f"Zapisano plików: {len(saved_now)}")
+        if save_errors:
+            self.lbl_status.setText(f"Błąd zapisu pliku: {save_errors[0]}")
+
+        self._pending_actions = manual_queue
+        if py_auto:
+            self._start_tool_worker(py_auto)
+        else:
+            self._refresh_tool_panel()
+
+    def _preview_pending_actions(self) -> None:
+        if not self._pending_actions:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Podgląd kodu / plików do wykonania")
+        dlg.resize(740, 520)
+        lay = QVBoxLayout(dlg)
+
+        edit = QPlainTextEdit()
+        edit.setReadOnly(True)
+        edit.setFont(QFont(self.appearance.code_font_family, max(9, self.appearance.code_font_size)))
+        chunks: list[str] = []
+        for idx, act in enumerate(self._pending_actions, start=1):
+            hdr = f"=== #{idx}: PYTHON (python-run) ===" if act.kind == "python" else f"=== #{idx}: PLIK ({act.filename}) ==="
+            chunks.append(f"{hdr}\n{act.content}")
+        edit.setPlainText("\n\n".join(chunks))
+        lay.addWidget(edit, 1)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        run_btn = btns.addButton("Wykonaj teraz", QDialogButtonBox.AcceptRole)
+        run_btn.clicked.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+
+        if dlg.exec_() == QDialog.Accepted:
+            self._execute_pending_actions()
+
+    def _execute_pending_actions(self) -> None:
+        if not self._pending_actions or self._tool_worker is not None:
+            return
+        acts = list(self._pending_actions)
+        self._pending_actions.clear()
+        self._start_tool_worker(acts)
+
+    def _execute_fallback_actions(self) -> None:
+        if not self._fallback_actions or self._tool_worker is not None:
+            return
+        acts = [self._fallback_actions[-1]]
+        self._fallback_actions.clear()
+        self._start_tool_worker(acts)
+
+    def _cancel_or_dismiss_tools(self) -> None:
+        if self._tool_worker is not None:
+            self._tool_worker.stop()
+            self.lbl_status.setText("Zatrzymywanie skryptu Python…")
+            return
+        self._pending_actions.clear()
+        self._refresh_tool_panel()
+
+    def _start_tool_worker(self, actions: list[ToolAction]) -> None:
+        self._tool_conv_id = self.current_conv.id
+        tool_inputs = self._recent_tool_input_files([], [])
+        self._tool_worker = ToolExecutionWorker(
+            actions=actions,
+            py_cfg=self.py_cfg,
+            temp_dir=self.files_cfg.temp_media_dir,
+            input_files=tool_inputs,
+            parent=self,
+        )
+        self._tool_worker.log_line.connect(self._on_stderr)
+        self._tool_worker.finished_report.connect(self._on_tool_finished)
+        self.lbl_status.setText("Uruchamianie Pythona lokalnie…")
+        self._refresh_tool_panel()
+        self._tool_worker.start()
+
+    def _on_tool_finished(self, report: ExecutionReport) -> None:
+        worker_conv_id = self._tool_conv_id
+        self._tool_worker = None
+        self._tool_conv_id = None
+
+        if report.saved_files:
+            self._merge_generated_files(report.saved_files)
+        self._refresh_output_dir_count()
+        self.lbl_status.setText(report.summary)
+        self._refresh_tool_panel()
+
+        if self._shutting_down:
+            return
+
+        if (
+            self.py_cfg.enabled
+            and self.py_cfg.auto_feedback
+            and worker_conv_id == self.current_conv.id
+            and not self.runner.is_running
+            and self._auto_steps_used < self.py_cfg.max_auto_steps
+            and (not report.ok or report.saved_files or report.stdout.strip())
+        ):
+            self._auto_steps_used += 1
+            fb = format_feedback_prompt(report, self.py_cfg.max_stdout_chars)
+            self._send_turn(fb, [], [])
+
+    def _merge_generated_files(self, new_files: list[Path]) -> None:
+        seen: set[Path] = set()
+        merged: list[Path] = []
+        for p in [*new_files, *self._generated_files]:
+            try:
+                rp = p.resolve()
+            except OSError:
+                continue
+            if rp.is_file() and rp not in seen:
+                seen.add(rp)
+                merged.append(rp)
+        self._generated_files = merged[: max(1, self.py_cfg.max_output_files)]
+        self._refresh_output_dir_count()
+        self._refresh_tool_panel()
+
+    def _clear_file_chips(self) -> None:
+        self._generated_files.clear()
+        self._refresh_tool_panel()
+
+    def _refresh_output_dir_count(self) -> None:
+        out_dir = self.py_cfg.output_dir
+        count = 0
+        if out_dir.is_dir():
+            try:
+                count = sum(1 for p in out_dir.iterdir() if p.is_file())
+            except OSError:
+                count = 0
+        self.btn_open_outputs.setText(f"📂 Pliki ({count})")
+
+    def _refresh_tool_panel(self) -> None:
+        worker_running = self._tool_worker is not None
+        has_pending = bool(self._pending_actions)
+        has_fallback = bool(self._fallback_actions) and not has_pending and not worker_running
+        self._generated_files = [p for p in self._generated_files if p.is_file()]
+        has_files = bool(self._generated_files)
+
+        self._pending_row.setVisible(worker_running or has_pending)
+        if worker_running:
+            self.lbl_pending.setText("Wykonywanie skryptu Python / zapis plików…")
+            self.btn_preview_tools.setVisible(False)
+            self.btn_run_tools.setVisible(False)
+            self.btn_cancel_tools.setText("Zatrzymaj")
+        elif has_pending:
+            n_py = sum(1 for a in self._pending_actions if a.kind == "python")
+            file_names = [a.filename for a in self._pending_actions if a.kind == "file"]
+            desc: list[str] = []
+            if n_py:
+                desc.append(f"{n_py} skrypt Python")
+            if file_names:
+                desc.append(f"pliki: {', '.join(file_names)}")
+            self.lbl_pending.setText(f"Model chce uruchomić/zapisać: {' · '.join(desc)}")
+            self.btn_preview_tools.setVisible(True)
+            self.btn_run_tools.setVisible(True)
+            self.btn_cancel_tools.setText("Odrzuć")
+
+        self._fallback_row.setVisible(has_fallback)
+        self._files_row.setVisible(has_files)
+
+        while self._files_inner_lay.count():
+            item = self._files_inner_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        for fp in self._generated_files:
+            chip = QWidget()
+            c_lay = QHBoxLayout(chip)
+            c_lay.setContentsMargins(0, 0, 0, 0)
+            c_lay.setSpacing(2)
+
+            sz = _fmt_size(fp)
+            label = f"{fp.name} ({sz})" if sz else fp.name
+            btn_open = QPushButton(label)
+            btn_open.setCursor(Qt.PointingHandCursor)
+            btn_open.setToolTip(f"Otwórz: {fp}")
+            btn_open.clicked.connect(lambda _=False, p=fp: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))))
+
+            btn_reveal = QPushButton("📂")
+            btn_reveal.setObjectName("GhostBtn")
+            btn_reveal.setFixedWidth(28)
+            btn_reveal.setCursor(Qt.PointingHandCursor)
+            btn_reveal.setToolTip("Pokaż w Eksploratorze")
+            btn_reveal.clicked.connect(lambda _=False, p=fp: self._reveal_file(p))
+
+            btn_save_as = QPushButton("💾")
+            btn_save_as.setObjectName("GhostBtn")
+            btn_save_as.setFixedWidth(28)
+            btn_save_as.setCursor(Qt.PointingHandCursor)
+            btn_save_as.setToolTip("Zapisz jako… (np. do Pobrane)")
+            btn_save_as.clicked.connect(lambda _=False, p=fp: self._save_file_as(p))
+
+            c_lay.addWidget(btn_open)
+            c_lay.addWidget(btn_reveal)
+            c_lay.addWidget(btn_save_as)
+            self._files_inner_lay.addWidget(chip)
+
+        if has_files:
+            self._files_inner_lay.addStretch()
+
+        self.tool_panel.setVisible(worker_running or has_pending or has_fallback or has_files)
+
+    def _open_outputs_folder(self) -> None:
+        out = self.py_cfg.output_dir
+        out.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(out)))
+
+    def _reveal_file(self, path: Path) -> None:
+        if os.name == "nt" and path.exists():
+            try:
+                subprocess.Popen(f'explorer.exe /select,"{path}"')
+                return
+            except Exception:
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+
+    def _save_file_as(self, src: Path) -> None:
+        if not src.is_file():
+            QMessageBox.warning(self, "Brak pliku", f"Plik już nie istnieje:\n{src}")
+            self._refresh_tool_panel()
+            return
+        downloads = Path.home() / "Downloads"
+        start = str((downloads if downloads.is_dir() else src.parent) / src.name)
+        chosen, _ = QFileDialog.getSaveFileName(self, "Zapisz plik jako…", start, "Wszystkie pliki (*.*)")
+        if not chosen:
+            return
+        try:
+            shutil.copy2(src, chosen)
+            self.lbl_status.setText(f"Zapisano kopię: {chosen}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Błąd zapisu", str(exc))
+
+    def closeEvent(self, event) -> None:
+        self._shutting_down = True
+        if self._tool_worker is not None:
+            self._tool_worker.stop()
+            self._tool_worker.wait(2000)
+        self._sync_window_metrics_to_appearance()
+        self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg)
+        self.runner.shutdown()
+        super().closeEvent(event)
