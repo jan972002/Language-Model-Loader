@@ -194,7 +194,7 @@
     "provider": "auto",
     "auto_run": true,
     "auto_feedback": true,
-    "presearch_enabled": true,
+    "presearch_enabled": false,
     "max_auto_steps": 2,
     "region": "pl-pl",
     "max_results": 5,

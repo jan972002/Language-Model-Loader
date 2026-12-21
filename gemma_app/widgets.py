@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QPixmap, QTextOption
+from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal, QRect, QSize
+from PyQt5.QtGui import QPixmap, QTextOption, QColor, QPainter, QPen, QFont
 from PyQt5.QtWidgets import (
     QApplication,
     QDialog,
@@ -16,6 +16,11 @@ from PyQt5.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QStyledItemDelegate,
+    QStyle,
+    QListWidget,
+    QMenu,
+    QAction,
 )
 
 from .config import AppearanceSettings, SUPPORTED_IMAGE_EXTS, SUPPORTED_TEXT_EXTS
@@ -819,3 +824,124 @@ class ComposerBox(QFrame):
         paths = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
         if paths:
             self.add_paths(paths)
+
+
+class _ConversationDelegate(QStyledItemDelegate):
+    more_clicked = pyqtSignal(int, object)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.hover_row: int = -1
+        self._btn_size = 24
+        self._margin = 6
+
+    def _more_rect(self, option_rect: QRect) -> QRect:
+        return QRect(
+            option_rect.right() - self._margin - self._btn_size,
+            option_rect.center().y() - self._btn_size // 2,
+            self._btn_size,
+            self._btn_size,
+        )
+
+    def sizeHint(self, option, index) -> QSize:
+        s = super().sizeHint(option, index)
+        return QSize(s.width(), max(36, s.height()))
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        painter.save()
+        rect = option.rect
+        is_selected = bool(option.state & QStyle.State_Selected)
+        is_hover = index.row() == self.hover_row
+
+        if is_selected:
+            painter.fillRect(rect, QColor("#2a3342"))
+        elif is_hover:
+            painter.fillRect(rect, QColor("#1e2430"))
+
+        show_more = is_hover or is_selected
+        btn_rect = self._more_rect(rect)
+
+        text_rect = QRect(
+            rect.left() + 10,
+            rect.top(),
+            (btn_rect.left() - rect.left() - 6) if show_more else (rect.width() - 16),
+            rect.height(),
+        )
+        title = str(index.data(Qt.DisplayRole) or "")
+        painter.setPen(QColor("#e6edf3" if is_selected else "#cbd5e1"))
+        font = QFont(option.font)
+        if is_selected:
+            font.setBold(True)
+        painter.setFont(font)
+        elided = painter.fontMetrics().elidedText(title, Qt.ElideRight, text_rect.width())
+        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+
+        if show_more:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#334155"))
+            painter.drawRoundedRect(btn_rect, 6, 6)
+
+            painter.setPen(QPen(QColor("#f8fafc"), 1))
+            painter.setBrush(QColor("#f8fafc"))
+            cy = btn_rect.center().y()
+            for dx in (-5, 0, 5):
+                painter.drawEllipse(btn_rect.center().x() + dx - 1, cy - 1, 3, 3)
+
+        painter.restore()
+
+    def editorEvent(self, event, model, option, index):
+        if event.type() == event.MouseButtonRelease and event.button() == Qt.LeftButton:
+            if self._more_rect(option.rect).contains(event.pos()):
+                self.more_clicked.emit(index.row(), event.globalPos())
+                return True
+        return super().editorEvent(event, model, option, index)
+
+
+class ConversationListWidget(QListWidget):
+    rename_requested = pyqtSignal(str)
+    delete_requested = pyqtSignal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self._delegate = _ConversationDelegate(self)
+        self.setItemDelegate(self._delegate)
+        self._delegate.more_clicked.connect(self._open_menu_for_row)
+
+    def mouseMoveEvent(self, event) -> None:
+        row = self.indexAt(event.pos()).row()
+        if row != self._delegate.hover_row:
+            self._delegate.hover_row = row
+            self.viewport().update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._delegate.hover_row != -1:
+            self._delegate.hover_row = -1
+            self.viewport().update()
+        super().leaveEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        row = self.indexAt(event.pos()).row()
+        if row >= 0:
+            self._open_menu_for_row(row, event.globalPos())
+
+    def _open_menu_for_row(self, row: int, global_pos) -> None:
+        item = self.item(row)
+        if not item:
+            return
+        conv_id = item.data(Qt.UserRole)
+        if not conv_id:
+            return
+
+        menu = QMenu(self)
+        act_rename = QAction("Zmień nazwę", menu)
+        act_delete = QAction("Usuń", menu)
+        menu.addAction(act_rename)
+        menu.addAction(act_delete)
+
+        chosen = menu.exec_(global_pos)
+        if chosen == act_rename:
+            self.rename_requested.emit(str(conv_id))
+        elif chosen == act_delete:
+            self.delete_requested.emit(str(conv_id))

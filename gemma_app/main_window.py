@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (
     QStackedWidget,
     QVBoxLayout,
     QWidget,
+    QInputDialog
 )
 
 from .config import (
@@ -52,7 +53,7 @@ from .settings_page import SettingsPage
 from .storage import ChatMessage, Conversation, SessionStore
 from .theme import build_qss
 from .web_search import WebAction, WebReport, WebSearchWorker, parse_web_actions
-from .widgets import ChatViewport, ComposerBox
+from .widgets import ChatViewport, ComposerBox, ConversationListWidget
 
 
 def _fmt_size(path: Path) -> str:
@@ -161,14 +162,13 @@ class MainWindow(QMainWindow):
         self.btn_new_chat.setCursor(Qt.PointingHandCursor)
         side_lay.addWidget(self.btn_new_chat)
 
-        self.conv_list = QListWidget()
+        self.conv_list = ConversationListWidget()
         self.conv_list.setObjectName("ConvList")
+        self.conv_list.rename_requested.connect(self._rename_conversation)
+        self.conv_list.delete_requested.connect(self._delete_conversation)
         side_lay.addWidget(self.conv_list, 1)
 
-        self.btn_del_chat = QPushButton("Usuń zaznaczony czat")
-        self.btn_del_chat.setObjectName("DangerBtn")
-        self.btn_del_chat.setCursor(Qt.PointingHandCursor)
-        side_lay.addWidget(self.btn_del_chat)
+
 
         self.h_splitter.addWidget(self.sidebar)
 
@@ -443,7 +443,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.btn_toggle_sidebar.clicked.connect(self._toggle_sidebar)
         self.btn_new_chat.clicked.connect(self._create_new_chat)
-        self.btn_del_chat.clicked.connect(self._delete_current_chat)
+
         self.conv_list.currentItemChanged.connect(self._on_conv_selected)
         self.nav_group.buttonClicked[int].connect(self._switch_tab)
 
@@ -736,15 +736,63 @@ class MainWindow(QMainWindow):
         self._load_conversation(conv)
         self._switch_tab(self._TAB_CHAT)
 
-    def _delete_current_chat(self) -> None:
+    def _rename_conversation(self, conv_id: str) -> None:
         if self._is_busy():
             return
-        self.store.delete(self.current_conv.id)
-        convs = self.store.list_conversations()
-        self.current_conv = convs[0] if convs else self.store.create_conversation("Nowy czat")
-        self.runner.mark_needs_clear()
+
+        conv = next((c for c in self._conversations if c.id == conv_id), None)
+        if conv is None:
+            return
+
+        new_title, ok = QInputDialog.getText(
+            self,
+            "Zmień nazwę czatu",
+            "Nowa nazwa:",
+            text=conv.title,
+        )
+        if not ok:
+            return
+
+        cleaned = " ".join(new_title.split())
+        if not cleaned:
+            return
+
+        conv.title = cleaned
+        self.store.save(conv)
+        if conv.id == self.current_conv.id:
+            self.current_conv.title = cleaned
+            self.lbl_title.setText(cleaned)
         self._refresh_sidebar()
-        self._load_conversation(self.current_conv)
+    def _delete_conversation(self, conv_id: str | None = None) -> None:
+        if self._is_busy():
+            return
+
+        target_id = conv_id or self.current_conv.id
+        conv = next((c for c in self._conversations if c.id == target_id), None)
+        if conv is None:
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Usuń czat",
+            f"Usunąć rozmowę „{conv.title}”?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        deleting_current = target_id == self.current_conv.id
+        self.store.delete(target_id)
+        convs = self.store.list_conversations()
+
+        if deleting_current:
+            self.current_conv = convs[0] if convs else self.store.create_conversation("Nowy czat")
+            self.runner.mark_needs_clear()
+            self._refresh_sidebar()
+            self._load_conversation(self.current_conv)
+        else:
+            self._refresh_sidebar()
 
     def _recent_tool_input_files(
         self,
