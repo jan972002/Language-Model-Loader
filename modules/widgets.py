@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QAbstractSlider,
 )
 
 from .config import AppearanceSettings, SUPPORTED_IMAGE_EXTS, SUPPORTED_TEXT_EXTS
@@ -150,6 +151,7 @@ class CodeBlockWidget(QFrame):
         root.addWidget(header)
 
         self.editor = QPlainTextEdit()
+        self.editor.setFocusPolicy(Qt.ClickFocus)
         self.editor.setReadOnly(True)
         self.editor.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.editor.setFrameStyle(QFrame.NoFrame)
@@ -221,7 +223,10 @@ class CodeBlockWidget(QFrame):
             self.editor.verticalScrollBar().setValue(sb_v)
             self.editor.horizontalScrollBar().setValue(sb_h)
 
-        self._height_timer.start(0)
+        if self.editor.viewport().width() >= 120:
+            self.update_height()
+        else:
+            self._height_timer.start(0)
 
     def apply_appearance(self, appearance: AppearanceSettings) -> None:
         self._appearance = appearance
@@ -354,7 +359,8 @@ class MessageBubble(QFrame):
         lbl.setObjectName("MessageBody")
         lbl.setWordWrap(True)
         lbl.setOpenExternalLinks(True)
-        lbl.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        lbl.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
+        lbl.setFocusPolicy(Qt.NoFocus)
         lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         if self._is_user:
             lbl.setTextFormat(Qt.PlainText)
@@ -368,6 +374,7 @@ class MessageBubble(QFrame):
         while len(self._block_widgets) > index:
             w = self._block_widgets.pop()
             self._content_layout.removeWidget(w)
+            w.hide()
             w.deleteLater()
         self._rendered_blocks = self._rendered_blocks[:index]
 
@@ -403,20 +410,27 @@ class MessageBubble(QFrame):
                     widget.setText(markdown_to_html(new_b.text, palette))
                 self._rendered_blocks[i] = new_b
 
-        if mismatch_idx is not None:
-            self._clear_block_widgets_from(mismatch_idx)
-        elif len(blocks) < len(self._rendered_blocks):
-            self._clear_block_widgets_from(len(blocks))
+        needs_swap = mismatch_idx is not None or len(blocks) < len(self._rendered_blocks)
+        if needs_swap:
+            self.setUpdatesEnabled(False)
+        try:
+            if mismatch_idx is not None:
+                self._clear_block_widgets_from(mismatch_idx)
+            elif len(blocks) < len(self._rendered_blocks):
+                self._clear_block_widgets_from(len(blocks))
 
-        for i in range(len(self._rendered_blocks), len(blocks)):
-            b = blocks[i]
-            if b.kind == "code":
-                w: QWidget = CodeBlockWidget(b.text, b.lang, self._appearance, closed=b.closed)
-            else:
-                w = self._make_text_label(b.text)
-            self._block_widgets.append(w)
-            self._rendered_blocks.append(b)
-            self._content_layout.addWidget(w)
+            for i in range(len(self._rendered_blocks), len(blocks)):
+                b = blocks[i]
+                if b.kind == "code":
+                    w: QWidget = CodeBlockWidget(b.text, b.lang, self._appearance, closed=b.closed)
+                else:
+                    w = self._make_text_label(b.text)
+                self._block_widgets.append(w)
+                self._rendered_blocks.append(b)
+                self._content_layout.addWidget(w)
+        finally:
+            if needs_swap:
+                self.setUpdatesEnabled(True)
 
     def apply_appearance(self, appearance: AppearanceSettings) -> None:
         self._appearance = appearance
@@ -456,6 +470,10 @@ class ChatViewport(QScrollArea):
         self._appearance = appearance
         self._assistant_name = (assistant_name or "Asystent").strip() or "Asystent"
 
+        self._stick_to_bottom = bool(appearance.auto_scroll)
+        self._force_scroll_once = False
+        self._auto_scrolling = False
+
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._scroll_to_max)
@@ -463,6 +481,11 @@ class ChatViewport(QScrollArea):
         self.setObjectName("ChatScroll")
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        sb = self.verticalScrollBar()
+        sb.rangeChanged.connect(self._on_scroll_range_changed)
+        sb.actionTriggered.connect(self._on_scroll_action)
+        sb.sliderMoved.connect(self._on_slider_moved)
 
         self._container = QWidget()
         self._container.setObjectName("ChatContainer")
@@ -493,6 +516,53 @@ class ChatViewport(QScrollArea):
         self._apply_column_width()
         self.show_empty_state()
 
+    def _set_scroll_value(self, value: int) -> None:
+        sb = self.verticalScrollBar()
+        self._auto_scrolling = True
+        try:
+            sb.setValue(value)
+        finally:
+            self._auto_scrolling = False
+
+    def _on_scroll_range_changed(self, _min_val: int, max_val: int) -> None:
+        if self._force_scroll_once or (self._stick_to_bottom and self._appearance.auto_scroll):
+            self._set_scroll_value(max_val)
+
+    def _on_scroll_action(self, action: int) -> None:
+        if self.verticalScrollBar().maximum() <= 0:
+            return
+        if action in (
+            QAbstractSlider.SliderSingleStepSub,
+            QAbstractSlider.SliderPageStepSub,
+            QAbstractSlider.SliderToMinimum,
+        ):
+            self._stick_to_bottom = False
+            self._force_scroll_once = False
+        elif action == QAbstractSlider.SliderToMaximum:
+            self._stick_to_bottom = bool(self._appearance.auto_scroll)
+        else:
+            QTimer.singleShot(0, self._sync_stick_from_position)
+
+    def _on_slider_moved(self, value: int) -> None:
+        sb = self.verticalScrollBar()
+        self._force_scroll_once = False
+        self._stick_to_bottom = bool(self._appearance.auto_scroll) and (sb.maximum() - value) <= 60
+
+    def _sync_stick_from_position(self) -> None:
+        if not self._auto_scrolling:
+            self._stick_to_bottom = bool(self._appearance.auto_scroll) and self._is_near_bottom()
+
+    def wheelEvent(self, event) -> None:
+        dy = event.pixelDelta().y()
+        if dy == 0:
+            dy = event.angleDelta().y()
+        super().wheelEvent(event)
+        if dy > 0 and self.verticalScrollBar().maximum() > 0:
+            self._stick_to_bottom = False
+            self._force_scroll_once = False
+        elif dy < 0:
+            self._stick_to_bottom = bool(self._appearance.auto_scroll) and self._is_near_bottom()
+
     def set_assistant_name(self, name: str, update_existing: bool = True) -> None:
         self._assistant_name = (name or "Asystent").strip() or "Asystent"
         if update_existing:
@@ -502,21 +572,25 @@ class ChatViewport(QScrollArea):
         elif self._active_bubble is not None:
             self._active_bubble.set_assistant_name(self._assistant_name)
 
-    def _apply_column_width(self) -> None:
+    def _apply_bubble_width(self, b: MessageBubble) -> None:
         avail = max(320, self.viewport().width() - 36)
+        max_w = self._appearance.chat_max_width
+        if b.is_user:
+            user_max = int(min(avail, max_w if max_w > 0 else avail) * 0.84)
+            b.setMaximumWidth(max(240, user_max))
+        else:
+            b.setMaximumWidth(16_777_215)
+        b.refresh_code_heights()
+
+    def _apply_column_width(self) -> None:
         max_w = self._appearance.chat_max_width
         if max_w and max_w > 0:
             self._column.setMaximumWidth(max_w)
         else:
             self._column.setMaximumWidth(16_777_215)
 
-        user_max = int(min(avail, max_w if max_w > 0 else avail) * 0.84)
         for b in self._bubbles:
-            if b.is_user:
-                b.setMaximumWidth(max(240, user_max))
-            else:
-                b.setMaximumWidth(16_777_215)
-            b.refresh_code_heights()
+            self._apply_bubble_width(b)
 
     def apply_appearance(self, appearance: AppearanceSettings) -> None:
         self._appearance = appearance
@@ -524,6 +598,7 @@ class ChatViewport(QScrollArea):
         for b in self._bubbles:
             b.apply_appearance(appearance)
         self._apply_column_width()
+        self._stick_to_bottom = bool(appearance.auto_scroll) and self._is_near_bottom()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -532,6 +607,9 @@ class ChatViewport(QScrollArea):
         self._apply_column_width()
 
     def clear_messages(self) -> None:
+        self._scroll_timer.stop()
+        self._force_scroll_once = False
+        self._stick_to_bottom = bool(self._appearance.auto_scroll)
         while self._column_layout.count():
             item = self._column_layout.takeAt(0)
             w = item.widget()
@@ -567,9 +645,9 @@ class ChatViewport(QScrollArea):
 
     def _is_near_bottom(self) -> bool:
         sb = self.verticalScrollBar()
-        return (sb.maximum() - sb.value()) <= 120
+        return (sb.maximum() - sb.value()) <= 60
 
-    def add_message(self, msg: ChatMessage) -> MessageBubble:
+    def add_message(self, msg: ChatMessage, scroll_once: bool = True) -> MessageBubble:
         self._hide_empty_state()
         bubble = MessageBubble(
             msg,
@@ -588,32 +666,34 @@ class ChatViewport(QScrollArea):
             row.addWidget(bubble, 1)
         self._column_layout.addLayout(row)
 
-        self._apply_column_width()
-        self._scroll_bottom(force=True)
+        self._apply_bubble_width(bubble)
+        if msg.role == "user":
+            self._stick_to_bottom = bool(self._appearance.auto_scroll)
+            self._scroll_bottom(force=True)
+        elif scroll_once:
+            self._scroll_bottom(force=True)
         return bubble
 
     def begin_assistant_stream(self) -> None:
         msg = ChatMessage(role="assistant", text="…")
         self._active_text = ""
-        self._active_bubble = self.add_message(msg)
+        self._active_bubble = self.add_message(msg, scroll_once=True)
 
     def set_assistant_text(self, text: str) -> None:
-        should_scroll = self._appearance.auto_scroll and self._is_near_bottom()
         if self._active_bubble is None:
             self.begin_assistant_stream()
         self._active_text = text
         self._active_bubble.set_text(text)
-        if should_scroll:
-            self._scroll_bottom(force=True)
+        if self._stick_to_bottom and self._appearance.auto_scroll:
+            self._scroll_bottom(force=False)
 
     def append_assistant_chunk(self, chunk: str) -> None:
-        should_scroll = self._appearance.auto_scroll and self._is_near_bottom()
         if self._active_bubble is None:
             self.begin_assistant_stream()
         self._active_text += chunk
         self._active_bubble.set_text(self._active_text.lstrip())
-        if should_scroll:
-            self._scroll_bottom(force=True)
+        if self._stick_to_bottom and self._appearance.auto_scroll:
+            self._scroll_bottom(force=False)
 
     def finish_assistant_stream(self, fallback_if_empty: str = "") -> str:
         final = self._active_text.strip() or fallback_if_empty
@@ -622,16 +702,19 @@ class ChatViewport(QScrollArea):
             self._active_bubble.refresh_code_heights()
         self._active_bubble = None
         self._active_text = ""
-        if self._appearance.auto_scroll:
-            self._scroll_bottom(force=True)
+        if self._stick_to_bottom and self._appearance.auto_scroll:
+            self._scroll_bottom(force=False)
         return final
 
     def _scroll_to_max(self) -> None:
-        sb = self.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        if self._force_scroll_once or (self._stick_to_bottom and self._appearance.auto_scroll):
+            self._force_scroll_once = False
+            self._set_scroll_value(self.verticalScrollBar().maximum())
 
     def _scroll_bottom(self, force: bool = False) -> None:
-        if not force and not self._is_near_bottom():
+        if force:
+            self._force_scroll_once = True
+        elif not (self._stick_to_bottom and self._appearance.auto_scroll):
             return
         self._scroll_timer.start(0)
 

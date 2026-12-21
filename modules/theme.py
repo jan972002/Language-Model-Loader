@@ -439,7 +439,18 @@ QListWidget#ConvList::item:selected {{
     padding: 0px;
     margin: 0px;
 }}
+QScrollArea#ChipScroll QScrollBar:horizontal {{
+    height: 6px;
+    margin: 0px 2px 0px 2px;
+}}
+QScrollArea#ChipScroll QScrollBar::handle:horizontal {{
+    border-radius: 3px;
+}}
 
+QAbstractScrollArea::corner {{
+    background: transparent;
+    border: none;
+}}
 QScrollArea#ChatScroll, QScrollArea#SettingsScroll {{
     background-color: {p['bg_app']};
     border: none;
@@ -805,35 +816,60 @@ QSplitter::handle:hover {{
 
 QScrollBar:vertical {{
     background: transparent;
-    width: 9px;
-    margin: 2px;
+    width: 10px;
+    margin: 4px 2px 4px 0px;
+    border: none;
 }}
 QScrollBar::handle:vertical {{
-    background: {p['scroll_handle']};
-    min-height: 28px;
+    background-color: {p['border_strong']};
+    min-height: 36px;
     border-radius: 4px;
 }}
 QScrollBar::handle:vertical:hover {{
-    background: {p['scroll_hover']};
+    background-color: {p['scroll_hover']};
 }}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+QScrollBar::handle:vertical:pressed {{
+    background-color: {p['accent']};
+}}
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical {{
     height: 0px;
+    width: 0px;
+    background: none;
+    border: none;
 }}
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
+
 QScrollBar:horizontal {{
     background: transparent;
-    height: 9px;
-    margin: 2px;
+    height: 8px;
+    margin: 0px 4px 2px 4px;
+    border: none;
 }}
 QScrollBar::handle:horizontal {{
-    background: {p['scroll_handle']};
-    min-width: 26px;
-    border-radius: 4px;
+    background-color: {p['border_strong']};
+    min-width: 36px;
+    border-radius: 3px;
 }}
 QScrollBar::handle:horizontal:hover {{
-    background: {p['scroll_hover']};
+    background-color: {p['scroll_hover']};
 }}
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+QScrollBar::handle:horizontal:pressed {{
+    background-color: {p['accent']};
+}}
+QScrollBar::add-line:horizontal,
+QScrollBar::sub-line:horizontal {{
     width: 0px;
+    height: 0px;
+    background: none;
+    border: none;
+}}
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {{
+    background: transparent;
 }}
 
 QFrame#CustomTitleBar {{
@@ -865,5 +901,26 @@ QPushButton#WinCloseBtn:hover {{
 }}
 QPushButton#WinCloseBtn:pressed {{
     background-color: #c50f1f;
+}}
+QSlider::groove:horizontal {{
+    height: 6px;
+    background-color: {p['border_strong']};
+    border-radius: 3px;
+}}
+QSlider::sub-page:horizontal {{
+    background-color: {p['accent']};
+    border-radius: 3px;
+}}
+QSlider::handle:horizontal {{
+    background-color: {p['fg_primary']};
+    border: 2px solid {p['accent']};
+    width: 14px;
+    height: 14px;
+    margin: -6px 0;
+    border-radius: 9px;
+}}
+QSlider::handle:horizontal:hover {{
+    background-color: {p['accent']};
+    border-color: {p['fg_primary']};
 }}
 """
