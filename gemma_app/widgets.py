@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal, QRect, QSize
+from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal, QRect, QSize,  QPoint
 from PyQt5.QtGui import QPixmap, QTextOption, QColor, QPainter, QPen, QFont
 from PyQt5.QtWidgets import (
     QApplication,
@@ -994,3 +994,157 @@ class ConversationListWidget(QListWidget):
             self.rename_requested.emit(str(conv_id))
         elif chosen == act_delete:
             self.delete_requested.emit(str(conv_id))
+
+class _WinCtrlButton(QPushButton):
+    def __init__(self, kind: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind  # "min", "max", "restore", "close"
+        self._icon_color = QColor("#cbd5e1")
+        self._hover_icon_color = QColor("#eef2f6")
+        self._hovered = False
+        self.setFixedSize(46, 36)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setObjectName("WinCloseBtn" if kind == "close" else "WinCtrlBtn")
+
+    def set_kind(self, kind: str) -> None:
+        self._kind = kind
+        self.update()
+
+    def set_icon_colors(self, normal: str, hover: str) -> None:
+        self._icon_color = QColor(normal)
+        self._hover_icon_color = QColor(hover)
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        color = self._hover_icon_color if self._hovered else self._icon_color
+        pen = QPen(color, 1.2)
+        pen.setCapStyle(Qt.FlatCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+
+        cx = self.width() // 2
+        cy = self.height() // 2
+
+        if self._kind == "min":
+            painter.drawLine(cx - 5, cy, cx + 5, cy)
+        elif self._kind == "max":
+            painter.drawRect(cx - 5, cy - 5, 10, 10)
+        elif self._kind == "restore":
+            painter.drawLine(cx - 3, cy - 5, cx + 5, cy - 5)
+            painter.drawLine(cx + 5, cy - 5, cx + 5, cy + 3)
+            painter.drawLine(cx - 3, cy - 5, cx - 3, cy - 3)
+            painter.drawLine(cx + 3, cy + 3, cx + 5, cy + 3)
+            painter.drawRect(cx - 5, cy - 3, 8, 8)
+        elif self._kind == "close":
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.drawLine(cx - 5, cy - 5, cx + 5, cy + 5)
+            painter.drawLine(cx + 5, cy - 5, cx - 5, cy + 5)
+        painter.end()
+
+
+class CustomTitleBar(QFrame):
+    minimize_clicked = pyqtSignal()
+    maximize_toggled = pyqtSignal()
+    close_clicked = pyqtSignal()
+
+    def __init__(self, title: str = "Gemma 3 Desktop Agent", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("CustomTitleBar")
+        self.setFixedHeight(36)
+        self._press_pos: QPoint | None = None
+        self._drag_offset: QPoint | None = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setObjectName("TitleBarText")
+        self.lbl_title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self.lbl_title)
+        lay.addStretch(1)
+
+        self.btn_min = _WinCtrlButton("min", self)
+        self.btn_min.setToolTip("Minimalizuj")
+        self.btn_max = _WinCtrlButton("max", self)
+        self.btn_max.setToolTip("Maksymalizuj")
+        self.btn_close = _WinCtrlButton("close", self)
+        self.btn_close.setToolTip("Zamknij")
+
+        self.btn_min.clicked.connect(self.minimize_clicked.emit)
+        self.btn_max.clicked.connect(self.maximize_toggled.emit)
+        self.btn_close.clicked.connect(self.close_clicked.emit)
+
+        lay.addWidget(self.btn_min)
+        lay.addWidget(self.btn_max)
+        lay.addWidget(self.btn_close)
+
+    def set_maximized(self, is_max: bool) -> None:
+        self.btn_max.set_kind("restore" if is_max else "max")
+        self.btn_max.setToolTip("Przywróć" if is_max else "Maksymalizuj")
+
+    def apply_theme(self, appearance: AppearanceSettings) -> None:
+        p = get_palette(appearance)
+        self.btn_min.set_icon_colors(p["fg_secondary"], p["fg_primary"])
+        self.btn_max.set_icon_colors(p["fg_secondary"], p["fg_primary"])
+        self.btn_close.set_icon_colors(p["fg_secondary"], "#ffffff")
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._press_pos = event.globalPos()
+            self._drag_offset = event.globalPos() - self.window().frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if (event.buttons() & Qt.LeftButton) and self._press_pos is not None:
+            if (event.globalPos() - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                win = self.window()
+                self._press_pos = None
+                if win.isMaximized():
+                    ratio_x = event.pos().x() / max(1, self.width())
+                    win.showNormal()
+                    self._drag_offset = QPoint(int(win.width() * ratio_x), self.height() // 2)
+                    win.move(event.globalPos() - self._drag_offset)
+                handle = win.windowHandle()
+                if handle is not None and hasattr(handle, "startSystemMove"):
+                    if handle.startSystemMove():
+                        self._drag_offset = None
+                        event.accept()
+                        return
+            else:
+                return
+
+        if (event.buttons() & Qt.LeftButton) and self._drag_offset is not None:
+            self.window().move(event.globalPos() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._press_pos = None
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._press_pos = None
+            self._drag_offset = None
+            self.maximize_toggled.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)

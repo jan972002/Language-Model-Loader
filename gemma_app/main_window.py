@@ -2,8 +2,11 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+import ctypes
+import ctypes.wintypes
+import sys
 
-from PyQt5.QtCore import QThread, Qt, QUrl
+from PyQt5.QtCore import QThread, Qt, QUrl, QEvent
 from PyQt5.QtGui import QDesktopServices, QFont, QKeySequence, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
@@ -53,7 +56,7 @@ from .settings_page import SettingsPage
 from .storage import ChatMessage, Conversation, SessionStore
 from .theme import build_qss
 from .web_search import WebAction, WebReport, WebSearchWorker, parse_web_actions
-from .widgets import ChatViewport, ComposerBox, ConversationListWidget
+from .widgets import ChatViewport, ComposerBox, ConversationListWidget, CustomTitleBar
 
 
 def _fmt_size(path: Path) -> str:
@@ -85,7 +88,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Gemma 3 Desktop Agent")
         self.setMinimumSize(720, 520)
-
         self.settings_mgr = settings_mgr
         self.cfg = cfg
         self.appearance = appearance
@@ -94,6 +96,8 @@ class MainWindow(QMainWindow):
         self.web_cfg = web_cfg
         self.store = SessionStore(self.files_cfg.sessions_dir)
         self.runner = LlamaProcessRunner(self)
+
+        self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
 
         self._tool_worker: ToolExecutionWorker | None = None
         self._tool_conv_id: str | None = None
@@ -129,18 +133,80 @@ class MainWindow(QMainWindow):
         self.resize(max(720, appearance.window_width), max(520, appearance.window_height))
         if appearance.window_maximized:
             self.showMaximized()
+        self._sync_window_chrome()
         self._apply_sidebar_visibility(appearance.show_sidebar)
         self._update_responsive_topbar()
+
+    def _toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _sync_window_chrome(self) -> None:
+        is_max = self.isMaximized()
+        if hasattr(self, "title_bar"):
+            self.title_bar.set_maximized(is_max)
+        if hasattr(self, "root_frame"):
+            self.root_frame.setProperty("maximized", is_max)
+            self.root_frame.style().unpolish(self.root_frame)
+            self.root_frame.style().polish(self.root_frame)
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.WindowStateChange:
+            self._sync_window_chrome()
+        super().changeEvent(event)
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32" and eventType == b"windows_generic_msg" and not self.isMaximized():
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0084 and msg.hWnd:  # WM_NCHITTEST
+                rect = ctypes.wintypes.RECT()
+                ctypes.windll.user32.GetWindowRect(ctypes.wintypes.HWND(msg.hWnd), ctypes.byref(rect))
+                x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                b = max(6, int(6 * self.devicePixelRatioF()))
+
+                on_left = rect.left <= x < rect.left + b
+                on_right = rect.right - b <= x < rect.right
+                on_top = rect.top <= y < rect.top + b
+                on_bottom = rect.bottom - b <= y < rect.bottom
+
+                if on_top and on_left:
+                    return True, 13  # HTTOPLEFT
+                if on_top and on_right:
+                    return True, 14  # HTTOPRIGHT
+                if on_bottom and on_left:
+                    return True, 16  # HTBOTTOMLEFT
+                if on_bottom and on_right:
+                    return True, 17  # HTBOTTOMRIGHT
+                if on_left:
+                    return True, 10  # HTLEFT
+                if on_right:
+                    return True, 11  # HTRIGHT
+                if on_top:
+                    return True, 12  # HTTOP
+                if on_bottom:
+                    return True, 15  # HTBOTTOM
+        return super().nativeEvent(eventType, message)
 
     def _is_busy(self) -> bool:
         return self.runner.is_running or self._tool_worker is not None or self._web_worker is not None
 
     def _build_ui(self) -> None:
-        root = QWidget(self)
-        self.setCentralWidget(root)
-        main_layout = QHBoxLayout(root)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
+
+
+        self.root_frame = QFrame(self)
+        self.root_frame.setObjectName("WindowRoot")
+        self.setCentralWidget(self.root_frame)
+
+        root_layout = QVBoxLayout(self.root_frame)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        self.title_bar = CustomTitleBar("Gemma 3 Desktop Agent", self.root_frame)
+        self.title_bar.apply_theme(self.appearance)
+        root_layout.addWidget(self.title_bar)
 
         self.h_splitter = QSplitter(Qt.Horizontal)
         self.h_splitter.setChildrenCollapsible(False)
@@ -164,6 +230,7 @@ class MainWindow(QMainWindow):
 
         self.conv_list = ConversationListWidget()
         self.conv_list.setObjectName("ConvList")
+        self.conv_list.apply_theme(self.appearance)
         self.conv_list.rename_requested.connect(self._rename_conversation)
         self.conv_list.delete_requested.connect(self._delete_conversation)
         side_lay.addWidget(self.conv_list, 1)
@@ -245,7 +312,7 @@ class MainWindow(QMainWindow):
         sw = max(190, min(460, self.appearance.sidebar_width))
         self.h_splitter.setSizes([sw, max(480, self.appearance.window_width - sw)])
 
-        main_layout.addWidget(self.h_splitter)
+        root_layout.addWidget(self.h_splitter, 1)
 
     def _build_chat_page(self) -> QFrame:
         chat_area = QFrame()
@@ -443,7 +510,9 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.btn_toggle_sidebar.clicked.connect(self._toggle_sidebar)
         self.btn_new_chat.clicked.connect(self._create_new_chat)
-
+        self.title_bar.minimize_clicked.connect(self.showMinimized)
+        self.title_bar.maximize_toggled.connect(self._toggle_maximize)
+        self.title_bar.close_clicked.connect(self.close)
         self.conv_list.currentItemChanged.connect(self._on_conv_selected)
         self.nav_group.buttonClicked[int].connect(self._switch_tab)
 
@@ -621,6 +690,8 @@ class MainWindow(QMainWindow):
         )
         self._apply_composer_width()
         self.viewport.apply_appearance(self.appearance)
+        self.title_bar.apply_theme(self.appearance)
+        self.conv_list.apply_theme(self.appearance)
         self.settings_page.update_preview(self.appearance)
 
         if (

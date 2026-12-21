@@ -758,4 +758,42 @@ QScrollBar::handle:horizontal:hover {{
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
     width: 0px;
 }}
+QFrame#WindowRoot {{
+    background-color: {p['bg_app']};
+    border: 1px solid {p['border_strong']};
+}}
+QFrame#WindowRoot[maximized="true"] {{
+    border: none;
+}}
+
+QFrame#CustomTitleBar {{
+    background-color: {p['bg_sidebar']};
+    border: none;
+    border-bottom: 1px solid {p['border']};
+}}
+
+QLabel#TitleBarText {{
+    color: {p['fg_muted']};
+    font-size: {max(10, ui_sz - 2)}px;
+    font-weight: 600;
+}}
+
+QPushButton#WinCtrlBtn, QPushButton#WinCloseBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px;
+}}
+QPushButton#WinCtrlBtn:hover {{
+    background-color: {p['hover']};
+}}
+QPushButton#WinCtrlBtn:pressed {{
+    background-color: {p['scroll_handle']};
+}}
+QPushButton#WinCloseBtn:hover {{
+    background-color: #e81123;
+}}
+QPushButton#WinCloseBtn:pressed {{
+    background-color: #c50f1f;
+}}
 """
