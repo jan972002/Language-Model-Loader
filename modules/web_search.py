@@ -45,7 +45,7 @@ class SearchResult:
 class WebReport:
     ok: bool
     summary: str
-    mode: str  # "presearch" | "tool"
+    mode: str
     provider: str = ""
     results: list[SearchResult] = field(default_factory=list)
     formatted_for_model: str = ""

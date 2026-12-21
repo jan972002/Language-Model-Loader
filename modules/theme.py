@@ -240,12 +240,18 @@ QMainWindow, QDialog, QMessageBox {{
 QMainWindow[qss_rounded="true"] {{
     background-color: transparent;
 }}
+
 QLabel, QCheckBox {{
     background-color: transparent;
     color: {p['fg_primary']};
     border: none;
     font-family: "{ui_font}", "Segoe UI", Arial, sans-serif;
     font-size: {ui_sz}px;
+    font-weight: 400;
+}}
+
+QLabel {{
+    padding: 0px 2px;
 }}
 
 QToolTip {{
@@ -276,6 +282,30 @@ QLabel#ModelBadge {{
     padding: 4px 10px;
     font-size: {max(10, ui_sz - 2)}px;
     font-weight: 600;
+}}
+
+QComboBox#ModelSelector {{
+    background-color: {p['bg_surface']};
+    color: {p['accent_text']};
+    border: 1px solid {p['border_strong']};
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-size: {max(10, ui_sz - 2)}px;
+    font-weight: 600;
+}}
+QComboBox#ModelSelector:hover,
+QComboBox#ModelSelector:focus {{
+    background-color: {p['hover']};
+    border-color: {p['accent_border']};
+}}
+QComboBox#ModelSelector QAbstractItemView {{
+    background-color: {p['bg_surface']};
+    color: {p['fg_primary']};
+    border: 1px solid {p['border_strong']};
+    selection-background-color: {p['accent_soft']};
+    selection-color: {p['fg_primary']};
+    outline: none;
+    padding: 4px;
 }}
 
 QLabel#RoleHeader {{
@@ -358,6 +388,7 @@ QFrame#WindowRoot[qss_rounded="true"] QFrame#SettingsPage {{
 QFrame#WindowRoot[qss_rounded="true"] QFrame#SettingsFooter {{
     border-bottom-right-radius: 11px;
 }}
+
 QFrame#Sidebar {{
     background-color: {p['bg_sidebar']};
     border: none;
@@ -381,6 +412,12 @@ QFrame#ChatArea, QFrame#LogPage, QFrame#SettingsPage {{
     border: none;
 }}
 
+QFrame#ToolPanel {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border_strong']};
+    border-radius: 12px;
+}}
+
 QFrame#SettingsFooter {{
     background-color: {p['bg_sidebar']};
     border: none;
@@ -394,23 +431,15 @@ QListWidget#ConvList {{
     color: {p['fg_secondary']};
     font-size: {ui_sz}px;
 }}
-QListWidget#ConvList::item {{
+QListWidget#ConvList::item,
+QListWidget#ConvList::item:hover,
+QListWidget#ConvList::item:selected {{
     background: transparent;
     border: none;
     padding: 0px;
     margin: 0px;
 }}
-QListWidget#ConvList::item:hover {{
-    background-color: {p['hover']};
-    color: {p['fg_primary']};
-}}
-QListWidget#ConvList::item:selected {{
-    background-color: {p['accent_soft']};
-    color: {p['fg_primary']};
-    border: 1px solid {p['accent_border']};
-}}
 
-/* Obszar czatu */
 QScrollArea#ChatScroll, QScrollArea#SettingsScroll {{
     background-color: {p['bg_app']};
     border: none;
@@ -419,7 +448,6 @@ QWidget#ChatContainer, QWidget#SettingsScrollBody {{
     background-color: {p['bg_app']};
 }}
 
-/* Dymki rozmowy */
 QFrame#UserBubble {{
     background-color: {p['bg_user_bubble']};
     border: 1px solid {p['border_user_bubble']};
@@ -431,7 +459,6 @@ QFrame#AssistantBubble {{
     border-radius: {rad}px;
 }}
 
-/* Karta kodu / tekstu do skopiowania */
 QFrame#CodeCard {{
     background-color: {p['bg_code']};
     border: 1px solid {p['border_code']};
@@ -489,7 +516,6 @@ QTextEdit#PromptInput {{
     selection-color: #ffffff;
 }}
 
-/* Załączniki */
 QScrollArea#ChipScroll {{
     background-color: transparent;
     border: none;
@@ -592,6 +618,20 @@ QPushButton#GhostBtn:hover {{
     border-color: {p['border_strong']};
 }}
 
+QPushButton#FileChipBtn {{
+    background-color: {p['bg_surface_alt']};
+    border: 1px solid {p['border']};
+    color: {p['fg_secondary']};
+    padding: 2px 8px;
+    border-radius: 7px;
+    font-size: {max(10, ui_sz - 1)}px;
+}}
+QPushButton#FileChipBtn:hover {{
+    background-color: {p['hover']};
+    color: {p['fg_primary']};
+    border-color: {p['accent_border']};
+}}
+
 QPushButton#CopyBtn {{
     background-color: {p['bg_surface']};
     border: 1px solid {p['border_strong']};
@@ -656,6 +696,7 @@ QTabWidget#SettingsTabs::pane {{
     background-color: {p['bg_app']};
     top: -1px;
 }}
+
 QTabBar::tab {{
     background-color: {p['bg_surface']};
     color: {p['fg_muted']};
@@ -663,14 +704,16 @@ QTabBar::tab {{
     border-bottom: none;
     border-top-left-radius: 9px;
     border-top-right-radius: 9px;
-    padding: 8px 18px;
+    padding: 7px 16px;
     margin-right: 4px;
-    font-weight: 600;
+    min-height: {max(22, ui_sz + 8)}px;
 }}
+
 QTabBar::tab:hover {{
     background-color: {p['hover']};
     color: {p['fg_primary']};
 }}
+
 QTabBar::tab:selected {{
     background-color: {p['bg_app']};
     color: {p['accent_text']};
@@ -681,15 +724,16 @@ QGroupBox {{
     background-color: {p['bg_surface']};
     border: 1px solid {p['border']};
     border-radius: 12px;
-    margin-top: 14px;
-    padding: 16px 14px 12px 14px;
-    font-weight: 600;
+    margin-top: {max(18, ui_sz + 8)}px;
+    padding: {max(18, ui_sz + 8)}px 14px 12px 14px;
     color: {p['accent_text']};
 }}
+
 QGroupBox::title {{
     subcontrol-origin: margin;
-    left: 14px;
-    padding: 0 6px;
+    subcontrol-position: top left;
+    left: 12px;
+    padding: 2px 12px;
     background-color: {p['bg_app']};
     border-radius: 4px;
 }}
@@ -699,7 +743,8 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QFontComboBox, QPlainTextEdit#Sy
     color: {p['fg_primary']};
     border: 1px solid {p['border_strong']};
     border-radius: 8px;
-    padding: 6px 9px;
+    padding: 6px 10px;
+    min-height: {max(22, ui_sz + 6)}px;
     selection-background-color: {p['accent']};
     selection-color: #ffffff;
 }}
@@ -789,13 +834,6 @@ QScrollBar::handle:horizontal:hover {{
 }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
     width: 0px;
-}}
-QFrame#WindowRoot {{
-    background-color: {p['bg_app']};
-    border: 1px solid {p['border_strong']};
-}}
-QFrame#WindowRoot[maximized="true"] {{
-    border: none;
 }}
 
 QFrame#CustomTitleBar {{

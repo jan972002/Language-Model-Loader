@@ -1,26 +1,26 @@
 from pathlib import Path
 
-from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal, QRect, QSize,  QPoint
-from PyQt5.QtGui import QPixmap, QTextOption, QColor, QPainter, QPen, QFont
+from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, QTimer, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QPainter, QPen, QPixmap, QTextOption
 from PyQt5.QtWidgets import (
+    QAction,
     QApplication,
     QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
     QTextEdit,
     QVBoxLayout,
     QWidget,
-    QStyledItemDelegate,
-    QStyle,
-    QListWidget,
-    QMenu,
-    QAction,
 )
 
 from .config import AppearanceSettings, SUPPORTED_IMAGE_EXTS, SUPPORTED_TEXT_EXTS
@@ -98,7 +98,6 @@ class ClickableThumb(QLabel):
 
 
 class CodeBlockWidget(QFrame):
-
     def __init__(
         self,
         code: str,
@@ -115,7 +114,14 @@ class CodeBlockWidget(QFrame):
         self._lang = lang
         self._appearance = appearance
         self._closed = closed
-        self._copy_reset_token = 0
+
+        self._height_timer = QTimer(self)
+        self._height_timer.setSingleShot(True)
+        self._height_timer.timeout.connect(self.update_height)
+
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.timeout.connect(lambda: self.btn_copy.setText("Kopiuj"))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -192,7 +198,15 @@ class CodeBlockWidget(QFrame):
         if not closed:
             self.lbl_meta.setText(f"·  {line_count} linii (piszę…)")
         else:
-            suffix = "linia" if line_count == 1 else ("linie" if 2 <= line_count % 10 <= 4 and not 12 <= line_count % 100 <= 14 else "linii")
+            suffix = (
+                "linia"
+                if line_count == 1
+                else (
+                    "linie"
+                    if 2 <= line_count % 10 <= 4 and not 12 <= line_count % 100 <= 14
+                    else "linii"
+                )
+            )
             self.lbl_meta.setText(f"·  {line_count} {suffix}")
 
         if lang_changed:
@@ -207,14 +221,14 @@ class CodeBlockWidget(QFrame):
             self.editor.verticalScrollBar().setValue(sb_v)
             self.editor.horizontalScrollBar().setValue(sb_h)
 
-        QTimer.singleShot(0, self.update_height)
+        self._height_timer.start(0)
 
     def apply_appearance(self, appearance: AppearanceSettings) -> None:
         self._appearance = appearance
         self._apply_editor_mode()
         palette = get_palette(appearance)
         self._highlighter.configure(self._lang, palette, appearance.syntax_highlight)
-        QTimer.singleShot(0, self.update_height)
+        self._height_timer.start(0)
 
     def update_height(self) -> None:
         doc = self.editor.document()
@@ -229,6 +243,8 @@ class CodeBlockWidget(QFrame):
                 total_h += max(fm.lineSpacing(), int(layout.blockBoundingRect(block).height()))
             total_h += 24
         else:
+            if doc.textWidth() != -1:
+                doc.setTextWidth(-1)
             line_h = fm.lineSpacing()
             lines = max(1, doc.blockCount())
             total_h = lines * line_h + 24
@@ -242,19 +258,12 @@ class CodeBlockWidget(QFrame):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        QTimer.singleShot(0, self.update_height)
+        self._height_timer.start(0)
 
     def _copy_to_clipboard(self) -> None:
         QApplication.clipboard().setText(self._raw_code)
-        self._copy_reset_token += 1
-        token = self._copy_reset_token
         self.btn_copy.setText("Skopiowano ✓")
-
-        def _restore() -> None:
-            if token == self._copy_reset_token:
-                self.btn_copy.setText("Kopiuj")
-
-        QTimer.singleShot(1400, _restore)
+        self._copy_timer.start(1400)
 
 
 class MessageBubble(QFrame):
@@ -263,13 +272,18 @@ class MessageBubble(QFrame):
         msg: ChatMessage,
         appearance: AppearanceSettings,
         parent: QWidget | None = None,
+        assistant_name: str = "Asystent",
     ) -> None:
         super().__init__(parent)
         self._msg = msg
         self._raw_text = msg.text
         self._appearance = appearance
+        self._assistant_name = (assistant_name or "Asystent").strip() or "Asystent"
         self._is_user = msg.role == "user"
-        self._copy_token = 0
+
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.timeout.connect(lambda: self._btn_copy_all.setText("Kopiuj całość"))
 
         self._rendered_blocks: list[ContentBlock] = []
         self._block_widgets: list[QWidget] = []
@@ -324,8 +338,12 @@ class MessageBubble(QFrame):
     def is_user(self) -> bool:
         return self._is_user
 
+    def set_assistant_name(self, name: str) -> None:
+        self._assistant_name = (name or "Asystent").strip() or "Asystent"
+        self._update_header_text()
+
     def _update_header_text(self) -> None:
-        who = "Ty" if self._is_user else "Gemma 3"
+        who = "Ty" if self._is_user else self._assistant_name
         if self._appearance.show_timestamps and self._msg.timestamp:
             self._lbl_header.setText(f"{who}  ·  {self._msg.timestamp}")
         else:
@@ -423,21 +441,25 @@ class MessageBubble(QFrame):
 
     def _copy_all(self) -> None:
         QApplication.clipboard().setText(self._raw_text)
-        self._copy_token += 1
-        token = self._copy_token
         self._btn_copy_all.setText("Skopiowano ✓")
-
-        def _restore() -> None:
-            if token == self._copy_token:
-                self._btn_copy_all.setText("Kopiuj całość")
-
-        QTimer.singleShot(1400, _restore)
+        self._copy_timer.start(1400)
 
 
 class ChatViewport(QScrollArea):
-    def __init__(self, appearance: AppearanceSettings, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        appearance: AppearanceSettings,
+        parent: QWidget | None = None,
+        assistant_name: str = "Asystent",
+    ) -> None:
         super().__init__(parent)
         self._appearance = appearance
+        self._assistant_name = (assistant_name or "Asystent").strip() or "Asystent"
+
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.timeout.connect(self._scroll_to_max)
+
         self.setObjectName("ChatScroll")
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -470,6 +492,15 @@ class ChatViewport(QScrollArea):
 
         self._apply_column_width()
         self.show_empty_state()
+
+    def set_assistant_name(self, name: str, update_existing: bool = True) -> None:
+        self._assistant_name = (name or "Asystent").strip() or "Asystent"
+        if update_existing:
+            for b in self._bubbles:
+                if not b.is_user:
+                    b.set_assistant_name(self._assistant_name)
+        elif self._active_bubble is not None:
+            self._active_bubble.set_assistant_name(self._assistant_name)
 
     def _apply_column_width(self) -> None:
         avail = max(320, self.viewport().width() - 36)
@@ -540,7 +571,12 @@ class ChatViewport(QScrollArea):
 
     def add_message(self, msg: ChatMessage) -> MessageBubble:
         self._hide_empty_state()
-        bubble = MessageBubble(msg, self._appearance, self._column)
+        bubble = MessageBubble(
+            msg,
+            self._appearance,
+            self._column,
+            assistant_name=self._assistant_name,
+        )
         self._bubbles.append(bubble)
 
         row = QHBoxLayout()
@@ -590,15 +626,14 @@ class ChatViewport(QScrollArea):
             self._scroll_bottom(force=True)
         return final
 
+    def _scroll_to_max(self) -> None:
+        sb = self.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
     def _scroll_bottom(self, force: bool = False) -> None:
         if not force and not self._is_near_bottom():
             return
-
-        def _do() -> None:
-            sb = self.verticalScrollBar()
-            sb.setValue(sb.maximum())
-
-        QTimer.singleShot(0, _do)
+        self._scroll_timer.start(0)
 
 
 class AttachmentChip(QFrame):
@@ -628,7 +663,12 @@ class ComposerBox(QFrame):
     send_requested = pyqtSignal(str, list, list)
     cancel_requested = pyqtSignal()
 
-    def __init__(self, image_exts: list[str] | set[str] | None = None, text_exts: list[str] | set[str] | None = None, parent: QWidget | None = None,) -> None:
+    def __init__(
+        self,
+        image_exts: list[str] | set[str] | None = None,
+        text_exts: list[str] | set[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("ComposerBox")
         self.setAcceptDrops(True)
@@ -666,9 +706,7 @@ class ComposerBox(QFrame):
         self.input_edit = QTextEdit()
         self.input_edit.setObjectName("PromptInput")
         self.input_edit.setAcceptDrops(False)
-        self.input_edit.setPlaceholderText(
-            "Zapytaj Gemmę… (Enter = wyślij, Shift+Enter = nowa linia, przeciągnij zdjęcia lub pliki)"
-        )
+        self.set_assistant_name("")
         self.input_edit.setMinimumHeight(52)
         self.input_edit.setMaximumHeight(180)
         self.input_edit.setFixedHeight(62)
@@ -703,6 +741,17 @@ class ComposerBox(QFrame):
         bottom.addWidget(self.btn_send)
         layout.addLayout(bottom)
 
+    def set_assistant_name(self, name: str) -> None:
+        clean = (name or "").strip()
+        if clean:
+            self.input_edit.setPlaceholderText(
+                f"Zapytaj ({clean})… (Enter = wyślij, Shift+Enter = nowa linia, przeciągnij zdjęcia lub pliki)"
+            )
+        else:
+            self.input_edit.setPlaceholderText(
+                "Napisz wiadomość… (Enter = wyślij, Shift+Enter = nowa linia, przeciągnij zdjęcia lub pliki)"
+            )
+
     def _auto_resize_input(self) -> None:
         doc_h = int(self.input_edit.document().size().height()) + 14
         target = max(56, min(180, doc_h))
@@ -722,9 +771,9 @@ class ComposerBox(QFrame):
         self._refresh_chips()
 
     def set_supported_exts(
-            self,
-            image_exts: list[str] | set[str],
-            text_exts: list[str] | set[str],
+        self,
+        image_exts: list[str] | set[str],
+        text_exts: list[str] | set[str],
     ) -> None:
         self._image_exts = {
             (e if e.startswith(".") else f".{e}").lower()
@@ -739,7 +788,10 @@ class ComposerBox(QFrame):
 
     def add_paths(self, paths: list[Path]) -> None:
         for raw in paths:
-            p = raw.resolve()
+            try:
+                p = raw.resolve()
+            except OSError:
+                continue
             if not p.is_file():
                 continue
             if p.suffix.lower() in self._image_exts:
@@ -832,6 +884,7 @@ class _ConversationDelegate(QStyledItemDelegate):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.hover_row: int = -1
+        self.hover_on_more: bool = False
         self._btn_size = 26
         self._margin = 6
         self._row_height = 40
@@ -912,11 +965,12 @@ class _ConversationDelegate(QStyledItemDelegate):
         painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
 
         if show_more:
-            parent_view = self.parent()
             over_btn = False
-            if parent_view is not None:
-                local_pos = parent_view.viewport().mapFromGlobal(parent_view.cursor().pos())
-                over_btn = btn_rect.contains(local_pos)
+            if is_hover:
+                parent_view = self.parent()
+                if parent_view is not None:
+                    local_pos = parent_view.viewport().mapFromGlobal(QCursor.pos())
+                    over_btn = btn_rect.contains(local_pos)
 
             painter.setPen(Qt.NoPen)
             painter.setBrush(self.btn_bg_hover if over_btn else self.btn_bg_normal)
@@ -932,7 +986,7 @@ class _ConversationDelegate(QStyledItemDelegate):
         painter.restore()
 
     def editorEvent(self, event, model, option, index):
-        if event.type() == event.MouseButtonRelease and event.button() == Qt.LeftButton:
+        if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
             row_rect = self._row_rect(option.rect)
             if self._more_rect(row_rect).contains(event.pos()):
                 self.more_clicked.emit(index.row(), event.globalPos())
@@ -958,15 +1012,22 @@ class ConversationListWidget(QListWidget):
         self.viewport().update()
 
     def mouseMoveEvent(self, event) -> None:
-        row = self.indexAt(event.pos()).row()
-        if row != self._delegate.hover_row:
+        idx = self.indexAt(event.pos())
+        row = idx.row()
+        on_more = False
+        if row >= 0:
+            row_rect = self._delegate._row_rect(self.visualRect(idx))
+            on_more = self._delegate._more_rect(row_rect).contains(event.pos())
+        if row != self._delegate.hover_row or on_more != self._delegate.hover_on_more:
             self._delegate.hover_row = row
-        self.viewport().update()
+            self._delegate.hover_on_more = on_more
+            self.viewport().update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
-        if self._delegate.hover_row != -1:
+        if self._delegate.hover_row != -1 or self._delegate.hover_on_more:
             self._delegate.hover_row = -1
+            self._delegate.hover_on_more = False
             self.viewport().update()
         super().leaveEvent(event)
 
@@ -995,10 +1056,11 @@ class ConversationListWidget(QListWidget):
         elif chosen == act_delete:
             self.delete_requested.emit(str(conv_id))
 
+
 class _WinCtrlButton(QPushButton):
     def __init__(self, kind: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._kind = kind  # "min", "max", "restore", "close"
+        self._kind = kind
         self._icon_color = QColor("#cbd5e1")
         self._hover_icon_color = QColor("#eef2f6")
         self._hovered = False
@@ -1060,7 +1122,7 @@ class CustomTitleBar(QFrame):
     maximize_toggled = pyqtSignal()
     close_clicked = pyqtSignal()
 
-    def __init__(self, title: str = "Gemma 3 Desktop Agent", parent: QWidget | None = None) -> None:
+    def __init__(self, title: str = "LLM Desktop Launcher", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("CustomTitleBar")
         self.setFixedHeight(36)
@@ -1070,6 +1132,23 @@ class CustomTitleBar(QFrame):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 0, 0, 0)
         lay.setSpacing(0)
+
+        self.lbl_icon = QLabel(self)
+        self.lbl_icon.setObjectName("TitleBarIcon")
+        self.lbl_icon.setFixedSize(18, 18)
+        self.lbl_icon.setAlignment(Qt.AlignCenter)
+        self.lbl_icon.setStyleSheet(
+            "padding: 0px; margin: 0px; border: none; background: transparent;"
+        )
+        self.lbl_icon.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.lbl_icon.hide()
+        lay.addWidget(self.lbl_icon)
+
+        self._icon_spacer = QWidget(self)
+        self._icon_spacer.setFixedSize(8, 1)
+        self._icon_spacer.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._icon_spacer.hide()
+        lay.addWidget(self._icon_spacer)
 
         self.lbl_title = QLabel(title)
         self.lbl_title.setObjectName("TitleBarText")
@@ -1091,6 +1170,23 @@ class CustomTitleBar(QFrame):
         lay.addWidget(self.btn_min)
         lay.addWidget(self.btn_max)
         lay.addWidget(self.btn_close)
+
+    def set_icon(self, icon: QIcon) -> None:
+        if icon.isNull():
+            self.lbl_icon.hide()
+            self._icon_spacer.hide()
+            return
+        pm = icon.pixmap(QSize(18, 18))
+        if pm.isNull():
+            self.lbl_icon.hide()
+            self._icon_spacer.hide()
+            return
+        self.lbl_icon.setPixmap(pm)
+        self.lbl_icon.show()
+        self._icon_spacer.show()
+
+    def set_title(self, title: str) -> None:
+        self.lbl_title.setText(title)
 
     def set_maximized(self, is_max: bool) -> None:
         self.btn_max.set_kind("restore" if is_max else "max")

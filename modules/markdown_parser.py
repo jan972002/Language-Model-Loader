@@ -81,7 +81,6 @@ def is_prose_fence(lang: str) -> bool:
 
 
 def parse_blocks(raw_text: str) -> list[ContentBlock]:
-    """Rozbija odpowiedź na bloki tekstu Markdown i bloki ```...``` (również niedomknięte w streamie)."""
     normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
 
@@ -188,7 +187,6 @@ def _format_inline(text: str, palette: dict) -> str:
 
 
 def markdown_to_html(md_text: str, palette: dict) -> str:
-    """Konwertuje podzbiór Markdown na czysty HTML kompatybilny z QLabel (RichText)."""
     lines = md_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     parts: list[str] = []
 
@@ -309,7 +307,6 @@ def _fmt(color: str, bold: bool = False, italic: bool = False) -> QTextCharForma
 
 
 class CodeSyntaxHighlighter(QSyntaxHighlighter):
-    """Lekki highlighter składni w czystym PyQt5 (bez zewnętrznych bibliotek)."""
 
     _PY_KEYWORDS = (
         r"\b(?:and|as|assert|async|await|break|class|continue|def|del|elif|else|"

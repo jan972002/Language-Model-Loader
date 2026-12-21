@@ -1,0 +1,1 @@
+"""Pakiet aplikacji dla lokalnych modeli z rodziny LLAMA"""

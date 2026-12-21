@@ -14,6 +14,7 @@ class ChatMessage:
     images: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
     timestamp: str = field(default_factory=lambda: datetime.now().strftime("%H:%M"))
+    model_name: str = ""
 
 
 _MESSAGE_FIELDS = {f.name for f in fields(ChatMessage)}

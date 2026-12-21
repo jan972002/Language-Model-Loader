@@ -8,20 +8,11 @@ from pathlib import Path
 from PyQt5.QtCore import QObject, QProcess, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter
 
-from .config import FilesAndLimitsConfig, InferenceConfig, PythonToolsConfig
-from .file_extractor import extract_file
-from .python_tools import build_tool_prompt_addon
-from .storage import ChatMessage
-
-
-
 from .config import FilesAndLimitsConfig, InferenceConfig, PythonToolsConfig, WebSearchConfig
 from .file_extractor import extract_file
 from .python_tools import build_tool_prompt_addon
 from .storage import ChatMessage
 from .web_search import build_web_prompt_addon
-
-
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -125,7 +116,6 @@ def _truncate_text(text: str, max_chars: int, label: str) -> tuple[str, bool]:
 
 
 class LlamaProcessRunner(QObject):
-
     assistant_text_updated = pyqtSignal(str)
     stderr_chunk = pyqtSignal(str)
     status_changed = pyqtSignal(str)
@@ -152,6 +142,8 @@ class LlamaProcessRunner(QObject):
         self._stdout_buf = ""
         self._step_stderr = ""
         self._active_launch_key: tuple | None = None
+        self._active_model_name = "Model"
+        self._active_cli_name = "llama-cli.exe"
         self._loaded_conv_id: str | None = None
         self._active_conv_id: str | None = None
         self._current_image_name = ""
@@ -185,15 +177,34 @@ class LlamaProcessRunner(QObject):
         image_paths: list[Path] | None = None,
     ) -> list[str]:
         errs: list[str] = []
-        if not cfg.cli_path.is_file():
-            errs.append(f"Brak binarki CLI:\n{cfg.cli_path}")
+        cli_path = cfg.effective_cli_path
+
+        if not cli_path.is_file():
+            role = "multimodalnej (mmproj)" if cfg.has_vision else "tekstowej (bez mmproj)"
+            errs.append(f"Brak binarki CLI {role}:\n{cli_path}")
         if not cfg.model_path.is_file():
             errs.append(f"Brak pliku modelu GGUF:\n{cfg.model_path}")
-        if not cfg.mmproj_path.is_file():
-            errs.append(f"Brak pliku mmproj (wymagany przez CLI):\n{cfg.mmproj_path}")
+
+        if cfg.has_vision:
+            assert cfg.mmproj_path is not None
+            if not cfg.mmproj_path.is_file():
+                errs.append(f"Brak pliku mmproj:\n{cfg.mmproj_path}")
+        else:
+            if image_paths:
+                errs.append(
+                    f"Profil „{cfg.active_label}” nie ma pliku mmproj (tryb tekstowy). "
+                    "Usuń załączone obrazy albo przełącz na profil z wizją."
+                )
+            if cfg.is_mtmd_cli:
+                errs.append(
+                    f"{cli_path.name} wymaga pliku mmproj. Dla modelu tekstowego wskaż llama-cli.exe "
+                    "w zakładce „Ścieżki i CLI” (albo jako nadpisanie CLI w profilu)."
+                )
+
         for img in image_paths or []:
             if not img.is_file():
                 errs.append(f"Brak obrazu:\n{img}")
+
         if cfg.extra_args.strip():
             try:
                 shlex.split(cfg.extra_args)
@@ -204,9 +215,11 @@ class LlamaProcessRunner(QObject):
     @staticmethod
     def _launch_key(cfg: InferenceConfig) -> tuple:
         return (
-            str(cfg.cli_path),
+            str(cfg.effective_cli_path),
             str(cfg.model_path),
-            str(cfg.mmproj_path),
+            str(cfg.mmproj_path) if cfg.mmproj_path else "",
+            cfg.has_vision,
+            cfg.is_mtmd_cli,
             cfg.ngl,
             cfg.max_tokens,
             cfg.ctx_size,
@@ -217,7 +230,7 @@ class LlamaProcessRunner(QObject):
             round(cfg.repeat_penalty, 3),
             cfg.seed,
             cfg.threads,
-            cfg.no_mmproj_offload,
+            cfg.no_mmproj_offload if cfg.has_vision else False,
             cfg.extra_args.strip(),
         )
 
@@ -334,13 +347,16 @@ class LlamaProcessRunner(QObject):
         return "\n\n".join(sections)
 
     def _build_launch_args(self, cfg: InferenceConfig) -> list[str]:
-        args = [
-            "-m", str(cfg.model_path),
-            "--mmproj", str(cfg.mmproj_path),
+        args = ["-m", str(cfg.model_path)]
+        if cfg.has_vision and cfg.mmproj_path is not None:
+            args.extend(["--mmproj", str(cfg.mmproj_path)])
+
+        args.extend([
             "-ngl", str(cfg.ngl),
             "-n", str(cfg.max_tokens),
             "-c", str(cfg.ctx_size),
-        ]
+        ])
+
         if cfg.use_sampling_overrides:
             args.extend([
                 "--temp", f"{cfg.temperature:.2f}",
@@ -353,7 +369,7 @@ class LlamaProcessRunner(QObject):
             if cfg.threads > 0:
                 args.extend(["-t", str(cfg.threads)])
 
-        if cfg.no_mmproj_offload:
+        if cfg.has_vision and cfg.no_mmproj_offload:
             args.append("--no-mmproj-offload")
 
         if cfg.extra_args.strip():
@@ -408,17 +424,24 @@ class LlamaProcessRunner(QObject):
             self.stderr_chunk.emit(f"[file] {f.name} -> {res.summary} | podgląd: {preview!r}\n")
 
             if res.image_paths:
-                for p_idx, img_p in enumerate(res.image_paths, start=1):
-                    prepared_images.append((img_p, f"{f.name} (str. {p_idx})"))
+                if cfg.has_vision:
+                    for p_idx, img_p in enumerate(res.image_paths, start=1):
+                        prepared_images.append((img_p, f"{f.name} (str. {p_idx})"))
+                else:
+                    self.stderr_chunk.emit(
+                        f"[file] Pominięto {len(res.image_paths)} renderów stron ze skanu '{f.name}' "
+                        f"(model „{cfg.active_label}” nie ma mmproj).\n"
+                    )
 
             if res.text:
                 prepared_files.append((f.name, res.extractor, res.text, res.was_truncated))
 
+        cli_path = cfg.effective_cli_path
         key = self._launch_key(cfg)
         proc_alive = self._process.state() != QProcess.NotRunning and self._state == _State.IDLE
 
         if proc_alive and self._active_launch_key != key:
-            self.stderr_chunk.emit("[runner] Zmiana parametrów modelu — restart procesu…\n")
+            self.stderr_chunk.emit("[runner] Zmiana modelu lub parametrów — restart procesu…\n")
             self.shutdown()
             proc_alive = False
 
@@ -442,8 +465,13 @@ class LlamaProcessRunner(QObject):
             if self._session_tokens_used + rough_new + reserve_out > cfg.ctx_size:
                 need_ctx_reset = True
                 self.stderr_chunk.emit(
-                    f"[runner] Kontekst bliski limitu (-c {cfg.ctx_size}). Wykonuję automatyczne /clear.\n"
+                    f"[runner] Kontekst bliski limitu (-c {cfg.ctx_size}). Czyszczenie sesji…\n"
                 )
+
+        if proc_alive and not cfg.is_mtmd_cli and (switching_conv or need_ctx_reset):
+            self.stderr_chunk.emit("[runner] Reset sesji dla trybu tekstowego (restart llama-cli)…\n")
+            self.shutdown()
+            proc_alive = False
 
         include_context = (not proc_alive) or switching_conv or need_ctx_reset
         prompt_text = self._build_prompt(
@@ -462,13 +490,16 @@ class LlamaProcessRunner(QObject):
 
         self._last_turn_tokens = _estimate_tokens(prompt_text, cpt) + image_tokens + 40
         self.stderr_chunk.emit(
-            f"[prompt] szac. wejście ~{self._last_turn_tokens} tok., zajęto wcześniej ~{self._session_tokens_used}, "
-            f"ctx={cfg.ctx_size}, include_ctx={include_context}, reset={need_ctx_reset}, img={len(prepared_images)}\n"
+            f"[prompt] model={cfg.active_label} | szac. wejście ~{self._last_turn_tokens} tok., "
+            f"zajęto ~{self._session_tokens_used}, ctx={cfg.ctx_size}, "
+            f"include_ctx={include_context}, reset={need_ctx_reset}, img={len(prepared_images)}\n"
         )
 
+        self._active_model_name = cfg.active_label
+        self._active_cli_name = cli_path.name
         self._pending_prompt = self._flatten_for_stdin(prompt_text)
         self._pending_images = prepared_images
-        self._pending_clear = proc_alive and (switching_conv or need_ctx_reset)
+        self._pending_clear = proc_alive and cfg.is_mtmd_cli and (switching_conv or need_ctx_reset)
         self._active_conv_id = conv_id
         self._stdout_buf = ""
         self._step_stderr = ""
@@ -484,10 +515,10 @@ class LlamaProcessRunner(QObject):
         self._state = _State.STARTING
 
         args = self._build_launch_args(cfg)
-        self.stderr_chunk.emit(f"[runner] Start: {cfg.cli_path.name} {' '.join(args)}\n")
-        self.status_changed.emit("Ładowanie modelu Gemma 3 do VRAM…")
-        self._process.setWorkingDirectory(str(cfg.cli_path.parent))
-        self._process.start(str(cfg.cli_path), args)
+        self.stderr_chunk.emit(f"[runner] Start: {cli_path.name} {' '.join(args)}\n")
+        self.status_changed.emit(f"Ładowanie modelu {self._active_model_name} do VRAM…")
+        self._process.setWorkingDirectory(str(cli_path.parent))
+        self._process.start(str(cli_path), args)
         return True
 
     def cancel(self) -> None:
@@ -561,7 +592,7 @@ class LlamaProcessRunner(QObject):
             self._pending_prompt = None
             self._state = _State.GENERATING
             self._stdout_buf = ""
-            self.status_changed.emit("Gemma 3 generuje odpowiedź…")
+            self.status_changed.emit(f"{self._active_model_name} generuje odpowiedź…")
             self._write_line(prompt)
             return
 
@@ -650,7 +681,7 @@ class LlamaProcessRunner(QObject):
                 self._active_conv_id = None
                 self._state = _State.IDLE
                 msg = (
-                    f"[Błąd wczytywania obrazu '{err_img}' przez llama-mtmd-cli — "
+                    f"[Błąd wczytywania obrazu '{err_img}' przez {self._active_cli_name} — "
                     "zapytanie nie zostało wysłane. Sprawdź zakładkę Logi.]"
                 )
                 self.turn_finished.emit(msg, False, f"Błąd obrazu: {err_img}")
@@ -673,7 +704,7 @@ class LlamaProcessRunner(QObject):
             self.turn_finished.emit(
                 answer,
                 True,
-                f"Gotowy (model ciepły, szac. kontekst ~{self._session_tokens_used} tok.)",
+                f"Gotowy ({self._active_model_name}, szac. kontekst ~{self._session_tokens_used} tok.)",
             )
 
     def _on_stderr(self) -> None:
@@ -702,6 +733,7 @@ class LlamaProcessRunner(QObject):
         prev_state = self._state.name
         step_err = self._step_stderr
         partial = self._strip_trailing_prompt(self._stdout_buf)
+        cli_name = self._active_cli_name
         self._reset_runtime_state()
 
         self.stderr_chunk.emit(
@@ -711,7 +743,7 @@ class LlamaProcessRunner(QObject):
         if was_busy:
             if _CTX_ERR_RE.search(step_err):
                 fallback = (
-                    "[Przekroczono limit kontekstu (-c) w llama-mtmd-cli. "
+                    f"[Przekroczono limit kontekstu (-c) w {cli_name}. "
                     "Zwiększ rozmiar kontekstu w zakładce Ustawienia lub wyślij krótszy plik.]"
                 )
                 self.turn_finished.emit(fallback, False, "Przekroczono kontekst (-c) — proces zresetowany")
@@ -721,7 +753,7 @@ class LlamaProcessRunner(QObject):
 
     def _on_process_error(self, error: QProcess.ProcessError) -> None:
         if error == QProcess.FailedToStart and not self._cancelling and not self._shutting_down:
-            msg = "Nie udało się uruchomić llama-mtmd-cli.exe (sprawdź ścieżkę i DLL-ki CUDA)."
+            msg = f"Nie udało się uruchomić {self._active_cli_name} (sprawdź ścieżkę i DLL-ki CUDA/Vulkan)."
             self._reset_runtime_state()
             self.stderr_chunk.emit(msg + "\n")
             self.turn_finished.emit(f"[Błąd: {msg}]", False, "Błąd uruchamiania procesu")

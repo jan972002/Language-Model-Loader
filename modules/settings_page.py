@@ -102,7 +102,7 @@ class SettingsPage(QFrame):
         body.setContentsMargins(20, 14, 20, 12)
         body.setSpacing(10)
 
-        title = QLabel("Ustawienia aplikacji (wszystkie opcje konfiguracji)")
+        title = QLabel("Ustawienia aplikacji")
         title.setObjectName("HeaderTitle")
         hint = QLabel(
             "Wszystkie parametry modelu, wyglądu, okna, ekstraktorów plików, środowiska Pythona, "

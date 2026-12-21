@@ -1,23 +1,25 @@
-import os
-import shutil
-import subprocess
-from pathlib import Path
 import ctypes
 import ctypes.wintypes
+import os
+import re
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 
-from PyQt5.QtCore import QThread, Qt, QUrl, QEvent
-from PyQt5.QtGui import QDesktopServices, QFont, QKeySequence, QTextCursor, QColor
+from PyQt5.QtCore import QEvent, QThread, Qt, QUrl
+from PyQt5.QtGui import QColor, QDesktopServices, QFont, QKeySequence, QTextCursor, QIcon
 from PyQt5.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
-    QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
@@ -30,7 +32,6 @@ from PyQt5.QtWidgets import (
     QStackedWidget,
     QVBoxLayout,
     QWidget,
-    QInputDialog
 )
 
 from .config import (
@@ -58,6 +59,19 @@ from .theme import build_qss, get_palette
 from .web_search import WebAction, WebReport, WebSearchWorker, parse_web_actions
 from .widgets import ChatViewport, ComposerBox, ConversationListWidget, CustomTitleBar
 
+_APP_WINDOW_TITLE = "LLM Desktop Launcher"
+_QUANT_TAIL_RE = re.compile(
+    r"[-_.]?(?:ud[-_])?(?:i?q[1-8](?:_[a-z0-9]+)*|bf16|fp16|f16|f32|fp32|mxfp4|fp8)$",
+    re.IGNORECASE,
+)
+_SIZE_TAG_RE = re.compile(r"\b(\d+(?:\.\d+)?[bm])\b", re.IGNORECASE)
+_INSTRUCT_TAIL_RE = re.compile(r"\s+\b(?:it|instruct|chat)\b$", re.IGNORECASE)
+_MMPROJ_SKIP_TOKENS = {
+    "mmproj", "model", "gguf", "f16", "f32", "bf16", "fp16", "fp32",
+    "q4", "q5", "q6", "q8", "k", "m", "s", "l", "xl", "it", "instruct",
+    "chat", "vision", "projector", "proj", "ud",
+}
+
 
 def _fmt_size(path: Path) -> str:
     try:
@@ -69,6 +83,114 @@ def _fmt_size(path: Path) -> str:
     if n < 1024 * 1024:
         return f"{n / 1024:.1f} KB"
     return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return str(a).strip().lower() == str(b).strip().lower()
+
+
+def _pretty_model_name(model_path: Path) -> str:
+    raw = (model_path.stem if model_path and str(model_path).strip() not in ("", ".") else "").strip()
+    if not raw:
+        return "Asystent"
+    cleaned = _QUANT_TAIL_RE.sub("", raw).strip(" -_.")
+    cleaned = re.sub(r"[-_]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = _INSTRUCT_TAIL_RE.sub("", cleaned).strip()
+    if not cleaned:
+        cleaned = raw
+    cleaned = _SIZE_TAG_RE.sub(lambda m: m.group(1).upper(), cleaned)
+    if cleaned == cleaned.lower():
+        cleaned = cleaned[:1].upper() + cleaned[1:]
+    if len(cleaned) > 34:
+        cleaned = cleaned[:33].rstrip() + "…"
+    return cleaned
+
+
+def _family_tokens(path: Path) -> list[str]:
+    stem = _QUANT_TAIL_RE.sub("", path.stem.lower())
+    parts = re.split(r"[^a-z0-9]+", stem)
+    return [tok for tok in parts if tok and tok not in _MMPROJ_SKIP_TOKENS]
+
+
+def _discover_models(current_model: Path) -> list[Path]:
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            key = str(p.resolve()).lower()
+        except OSError:
+            key = str(p).strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            found.append(p)
+
+    model_dir = current_model.parent if str(current_model).strip() not in ("", ".") else None
+    if model_dir is not None and model_dir.is_dir():
+        try:
+            candidates = sorted(
+                (
+                    p for p in model_dir.iterdir()
+                    if p.is_file()
+                    and p.suffix.lower() == ".gguf"
+                    and "mmproj" not in p.name.lower()
+                ),
+                key=lambda x: x.name.lower(),
+            )
+            for c in candidates:
+                _add(c)
+        except OSError:
+            pass
+
+    if str(current_model).strip() not in ("", "."):
+        _add(current_model)
+    return found
+
+
+def _find_matching_mmproj(model_path: Path, current_mmproj: Path) -> Path | None:
+    model_dir = model_path.parent
+    if not model_dir.is_dir():
+        return None
+    try:
+        mmprojs = sorted(
+            (
+                p for p in model_dir.iterdir()
+                if p.is_file()
+                and p.suffix.lower() == ".gguf"
+                and "mmproj" in p.name.lower()
+            ),
+            key=lambda x: x.name.lower(),
+        )
+    except OSError:
+        return None
+
+    if not mmprojs:
+        return None
+
+    model_tokens = _family_tokens(model_path)
+    if not model_tokens:
+        return None
+    primary = model_tokens[0]
+    model_set = set(model_tokens)
+
+    best_path: Path | None = None
+    best_score = -1
+    for cand in mmprojs:
+        cand_tokens = _family_tokens(cand)
+        if not cand_tokens or primary not in cand_tokens:
+            continue
+        score = len(model_set.intersection(cand_tokens)) * 10
+        if _same_path(cand, current_mmproj):
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_path = cand
+
+    return best_path
 
 
 class MainWindow(QMainWindow):
@@ -86,7 +208,11 @@ class MainWindow(QMainWindow):
         web_cfg: WebSearchConfig,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("LLM Desktop Launcher")
+        self.setWindowTitle(_APP_WINDOW_TITLE)
+        app_inst = QApplication.instance()
+        app_icon = app_inst.windowIcon() if app_inst is not None else QIcon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
         self.setMinimumSize(720, 520)
         self.settings_mgr = settings_mgr
         self.cfg = cfg
@@ -99,7 +225,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
         self._use_dwm_round = (
-                sys.platform == "win32" and sys.getwindowsversion().build >= 22000
+            sys.platform == "win32" and sys.getwindowsversion().build >= 22000
         )
         if not self._use_dwm_round:
             self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -120,15 +246,18 @@ class MainWindow(QMainWindow):
         self._retired_web_workers: list[QThread] = []
 
         self._shutting_down = False
+        self._model_paths: list[Path] = []
 
         self._conversations: list[Conversation] = self.store.list_conversations()
         self.current_conv: Conversation = (
             self._conversations[0] if self._conversations else self.store.create_conversation()
         )
-
+        self._sync_app_font()
         self._build_ui()
         self._connect_signals()
         self._setup_shortcuts()
+        self._refresh_model_selector()
+        self._apply_model_branding()
         self._refresh_sidebar()
         self._load_conversation(self.current_conv)
         self._refresh_output_dir_count()
@@ -141,6 +270,20 @@ class MainWindow(QMainWindow):
         self._sync_window_chrome()
         self._apply_sidebar_visibility(appearance.show_sidebar)
         self._update_responsive_topbar()
+
+    def _assistant_display_name(self) -> str:
+        return _pretty_model_name(self.cfg.model_path)
+
+    def _set_status(self, text: str) -> None:
+        self.lbl_status.setText(text)
+        self.lbl_status.setToolTip(text)
+
+    def _sync_app_font(self) -> None:
+        app_instance = QApplication.instance()
+        if app_instance is not None:
+            f = QFont(self.appearance.ui_font_family)
+            f.setPixelSize(max(10, int(self.appearance.ui_font_size)))
+            app_instance.setFont(f)
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():
@@ -188,12 +331,18 @@ class MainWindow(QMainWindow):
             self.root_frame.setProperty("dwm_rounded", self._use_dwm_round)
             self.root_frame.setProperty("qss_rounded", qss_round)
 
-            widgets = [self, self.root_frame, self.title_bar, self.title_bar.btn_close, self.sidebar]
-            for i in range(self.stack.count()):
-                widgets.append(self.stack.widget(i))
-            footer = self.settings_page.findChild(QFrame, "SettingsFooter")
-            if footer is not None:
-                widgets.append(footer)
+            widgets: list[QWidget] = [self, self.root_frame]
+            if hasattr(self, "title_bar"):
+                widgets.extend([self.title_bar, self.title_bar.btn_close])
+            if hasattr(self, "sidebar"):
+                widgets.append(self.sidebar)
+            if hasattr(self, "stack"):
+                for i in range(self.stack.count()):
+                    widgets.append(self.stack.widget(i))
+            if hasattr(self, "settings_page"):
+                footer = self.settings_page.findChild(QFrame, "SettingsFooter")
+                if footer is not None:
+                    widgets.append(footer)
 
             for w in widgets:
                 w.style().unpolish(w)
@@ -208,7 +357,7 @@ class MainWindow(QMainWindow):
     def nativeEvent(self, eventType, message):
         if sys.platform == "win32" and eventType == b"windows_generic_msg" and not self.isMaximized():
             msg = ctypes.wintypes.MSG.from_address(int(message))
-            if msg.message == 0x0084 and msg.hWnd:  # WM_NCHITTEST
+            if msg.message == 0x0084 and msg.hWnd:
                 rect = ctypes.wintypes.RECT()
                 ctypes.windll.user32.GetWindowRect(ctypes.wintypes.HWND(msg.hWnd), ctypes.byref(rect))
                 x = ctypes.c_short(msg.lParam & 0xFFFF).value
@@ -221,29 +370,27 @@ class MainWindow(QMainWindow):
                 on_bottom = rect.bottom - b <= y < rect.bottom
 
                 if on_top and on_left:
-                    return True, 13  # HTTOPLEFT
+                    return True, 13
                 if on_top and on_right:
-                    return True, 14  # HTTOPRIGHT
+                    return True, 14
                 if on_bottom and on_left:
-                    return True, 16  # HTBOTTOMLEFT
+                    return True, 16
                 if on_bottom and on_right:
-                    return True, 17  # HTBOTTOMRIGHT
+                    return True, 17
                 if on_left:
-                    return True, 10  # HTLEFT
+                    return True, 10
                 if on_right:
-                    return True, 11  # HTRIGHT
+                    return True, 11
                 if on_top:
-                    return True, 12  # HTTOP
+                    return True, 12
                 if on_bottom:
-                    return True, 15  # HTBOTTOM
+                    return True, 15
         return super().nativeEvent(eventType, message)
 
     def _is_busy(self) -> bool:
         return self.runner.is_running or self._tool_worker is not None or self._web_worker is not None
 
     def _build_ui(self) -> None:
-
-
         self.root_frame = QFrame(self)
         self.root_frame.setObjectName("WindowRoot")
         self.setCentralWidget(self.root_frame)
@@ -252,8 +399,11 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        self.title_bar = CustomTitleBar("Gemma 3 Desktop Agent", self.root_frame)
+        self.title_bar = CustomTitleBar(_APP_WINDOW_TITLE, self.root_frame)
         self.title_bar.apply_theme(self.appearance)
+        app_inst = QApplication.instance()
+        if app_inst is not None and not app_inst.windowIcon().isNull():
+            self.title_bar.set_icon(app_inst.windowIcon())
         root_layout.addWidget(self.title_bar)
 
         self.h_splitter = QSplitter(Qt.Horizontal)
@@ -267,9 +417,9 @@ class MainWindow(QMainWindow):
         side_lay.setContentsMargins(12, 14, 12, 12)
         side_lay.setSpacing(10)
 
-        brand = QLabel("GEMMA 3 · LOCAL")
-        brand.setObjectName("AppBrand")
-        side_lay.addWidget(brand)
+        self.lbl_brand = QLabel("LLM · LOCAL")
+        self.lbl_brand.setObjectName("AppBrand")
+        side_lay.addWidget(self.lbl_brand)
 
         self.btn_new_chat = QPushButton("+  Nowy czat")
         self.btn_new_chat.setObjectName("NewChatBtn")
@@ -279,11 +429,7 @@ class MainWindow(QMainWindow):
         self.conv_list = ConversationListWidget()
         self.conv_list.setObjectName("ConvList")
         self.conv_list.apply_theme(self.appearance)
-        self.conv_list.rename_requested.connect(self._rename_conversation)
-        self.conv_list.delete_requested.connect(self._delete_conversation)
         side_lay.addWidget(self.conv_list, 1)
-
-
 
         self.h_splitter.addWidget(self.sidebar)
 
@@ -311,9 +457,14 @@ class MainWindow(QMainWindow):
         self.lbl_title.setMinimumWidth(0)
         top_lay.addWidget(self.lbl_title, 1)
 
-        self.lbl_model_badge = QLabel(self.cfg.model_path.name)
-        self.lbl_model_badge.setObjectName("ModelBadge")
-        top_lay.addWidget(self.lbl_model_badge)
+        self.combo_model = QComboBox()
+        self.combo_model.setObjectName("ModelSelector")
+        self.combo_model.setCursor(Qt.PointingHandCursor)
+        self.combo_model.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_model.setMinimumContentsLength(14)
+        self.combo_model.setMinimumWidth(140)
+        self.combo_model.setMaximumWidth(280)
+        top_lay.addWidget(self.combo_model)
 
         tab_strip = QFrame()
         tab_strip.setObjectName("NavTabStrip")
@@ -369,11 +520,14 @@ class MainWindow(QMainWindow):
         chat_lay.setContentsMargins(0, 0, 0, 12)
         chat_lay.setSpacing(8)
 
-        self.viewport = ChatViewport(self.appearance)
+        self.viewport = ChatViewport(
+            self.appearance,
+            assistant_name=self._assistant_display_name(),
+        )
         chat_lay.addWidget(self.viewport, 1)
 
         self.tool_panel = QFrame()
-        self.tool_panel.setFrameShape(QFrame.StyledPanel)
+        self.tool_panel.setObjectName("ToolPanel")
         tp_lay = QVBoxLayout(self.tool_panel)
         tp_lay.setContentsMargins(12, 8, 12, 8)
         tp_lay.setSpacing(6)
@@ -442,11 +596,14 @@ class MainWindow(QMainWindow):
         ws_lay.addWidget(lbl_sources)
 
         self._web_sources_scroll = QScrollArea()
+        self._web_sources_scroll.setObjectName("ChipScroll")
         self._web_sources_scroll.setWidgetResizable(True)
         self._web_sources_scroll.setFrameShape(QFrame.NoFrame)
         self._web_sources_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._web_sources_scroll.setFixedHeight(36)
         self._web_sources_inner = QWidget()
+        self._web_sources_inner.setObjectName("ChipContainer")
+        self._web_sources_inner.setAttribute(Qt.WA_StyledBackground, True)
         self._web_sources_inner_lay = QHBoxLayout(self._web_sources_inner)
         self._web_sources_inner_lay.setContentsMargins(0, 0, 0, 0)
         self._web_sources_inner_lay.setSpacing(6)
@@ -468,11 +625,14 @@ class MainWindow(QMainWindow):
         fr_lay.addWidget(lbl_files)
 
         self._files_scroll = QScrollArea()
+        self._files_scroll.setObjectName("ChipScroll")
         self._files_scroll.setWidgetResizable(True)
         self._files_scroll.setFrameShape(QFrame.NoFrame)
         self._files_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._files_scroll.setFixedHeight(36)
         self._files_inner = QWidget()
+        self._files_inner.setObjectName("ChipContainer")
+        self._files_inner.setAttribute(Qt.WA_StyledBackground, True)
         self._files_inner_lay = QHBoxLayout(self._files_inner)
         self._files_inner_lay.setContentsMargins(0, 0, 0, 0)
         self._files_inner_lay.setSpacing(6)
@@ -509,8 +669,10 @@ class MainWindow(QMainWindow):
         status_row.setSpacing(8)
         self.lbl_status = QLabel("Gotowy (pierwsza wiadomość załaduje model do VRAM)")
         self.lbl_status.setObjectName("StatusLabel")
-        status_row.addWidget(self.lbl_status)
-        status_row.addStretch()
+        self.lbl_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_status.setMinimumWidth(0)
+        self.lbl_status.setToolTip(self.lbl_status.text())
+        status_row.addWidget(self.lbl_status, 1)
 
         self.btn_toggle_web = QPushButton("🌐 Auto-szukaj: WYŁ.")
         self.btn_toggle_web.setObjectName("GhostBtn")
@@ -518,7 +680,7 @@ class MainWindow(QMainWindow):
         self.btn_toggle_web.setCursor(Qt.PointingHandCursor)
         self.btn_toggle_web.setToolTip(
             "Gdy włączone (tryb Pre-search), każde pytanie najpierw szuka aktualnych informacji w sieci "
-            "zanim trafi do Gemmy."
+            "zanim trafi do modelu."
         )
         status_row.addWidget(self.btn_toggle_web)
 
@@ -562,6 +724,9 @@ class MainWindow(QMainWindow):
         self.title_bar.maximize_toggled.connect(self._toggle_maximize)
         self.title_bar.close_clicked.connect(self.close)
         self.conv_list.currentItemChanged.connect(self._on_conv_selected)
+        self.conv_list.rename_requested.connect(self._rename_conversation)
+        self.conv_list.delete_requested.connect(self._delete_conversation)
+        self.combo_model.currentIndexChanged.connect(self._on_model_selected)
         self.nav_group.buttonClicked[int].connect(self._switch_tab)
 
         self.settings_page.settings_applied.connect(self._on_settings_applied)
@@ -586,7 +751,7 @@ class MainWindow(QMainWindow):
 
         self.runner.assistant_text_updated.connect(self.viewport.set_assistant_text)
         self.runner.stderr_chunk.connect(self._on_stderr)
-        self.runner.status_changed.connect(self.lbl_status.setText)
+        self.runner.status_changed.connect(self._set_status)
         self.runner.turn_finished.connect(self._on_turn_finished)
         self.runner.validation_failed.connect(lambda m: QMessageBox.warning(self, "Błąd konfiguracji", m))
 
@@ -595,6 +760,69 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_sidebar)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=lambda: self._switch_tab(self._TAB_SETTINGS))
         QShortcut(QKeySequence("Ctrl+L"), self, activated=lambda: self._switch_tab(self._TAB_LOGS))
+
+    def _refresh_model_selector(self) -> None:
+        self._model_paths = _discover_models(self.cfg.model_path)
+        self.combo_model.blockSignals(True)
+        self.combo_model.clear()
+        active_idx = 0
+        for idx, p in enumerate(self._model_paths):
+            label = p.name if p.name else "(brak modelu)"
+            self.combo_model.addItem(label, str(p))
+            self.combo_model.setItemData(idx, str(p), Qt.ToolTipRole)
+            if _same_path(p, self.cfg.model_path):
+                active_idx = idx
+        if self._model_paths:
+            self.combo_model.setCurrentIndex(active_idx)
+            self.combo_model.setToolTip(str(self._model_paths[active_idx]))
+        self.combo_model.blockSignals(False)
+
+    def _restore_active_model_in_combo(self) -> None:
+        self.combo_model.blockSignals(True)
+        for idx, p in enumerate(self._model_paths):
+            if _same_path(p, self.cfg.model_path):
+                self.combo_model.setCurrentIndex(idx)
+                break
+        self.combo_model.blockSignals(False)
+
+    def _apply_model_branding(self) -> None:
+        display_name = self._assistant_display_name()
+        self.title_bar.set_title(_APP_WINDOW_TITLE)
+        self.lbl_brand.setText("LLM · LOCAL")
+        self.lbl_brand.setToolTip(str(self.cfg.model_path))
+        self.viewport.set_assistant_name(display_name, update_existing=True)
+        self.composer.set_assistant_name(display_name)
+
+    def _on_model_selected(self, index: int) -> None:
+        if index < 0 or index >= len(self._model_paths):
+            return
+        chosen = self._model_paths[index]
+        if _same_path(chosen, self.cfg.model_path):
+            return
+        if self._is_busy():
+            self._restore_active_model_in_combo()
+            QMessageBox.information(
+                self,
+                "Praca w toku",
+                "Poczekaj na zakończenie bieżącej operacji przed zmianą modelu.",
+            )
+            return
+
+        self.cfg.model_path = chosen
+        matched_mmproj = _find_matching_mmproj(chosen, self.cfg.mmproj_path)
+        if matched_mmproj is not None:
+            self.cfg.mmproj_path = matched_mmproj
+            mmproj_note = f" · mmproj: {matched_mmproj.name}"
+        elif str(self.cfg.mmproj_path).strip() and self.cfg.mmproj_path.is_file():
+            mmproj_note = " — sprawdź mmproj w Ustawienia → Ścieżki i CLI"
+        else:
+            mmproj_note = ""
+
+        self.combo_model.setToolTip(str(chosen))
+        self.runner.mark_needs_clear()
+        self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg, self.web_cfg)
+        self._apply_model_branding()
+        self._set_status(f"Wybrano model: {chosen.name}{mmproj_note}")
 
     def _current_window_metrics(self) -> tuple[int, int, bool, int, bool]:
         win_max = self.isMaximized()
@@ -658,7 +886,7 @@ class MainWindow(QMainWindow):
             self.h_splitter.setSizes([sw, max(320, total - sw)])
 
     def _update_responsive_topbar(self) -> None:
-        self.lbl_model_badge.setVisible(self.width() >= 960)
+        self.combo_model.setVisible(self.width() >= 900)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -685,7 +913,7 @@ class MainWindow(QMainWindow):
         self._update_web_toggle_btn()
         self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg, self.web_cfg)
         state = "włączony" if self.web_cfg.presearch_enabled else "wyłączony"
-        self.lbl_status.setText(f"Tryb Pre-search (szukanie przed pytaniem): {state}")
+        self._set_status(f"Tryb Pre-search (szukanie przed pytaniem): {state}")
 
     def _on_settings_applied(
         self,
@@ -696,6 +924,7 @@ class MainWindow(QMainWindow):
         new_web: WebSearchConfig,
         return_to_chat: bool,
     ) -> None:
+        old_cfg = self.cfg
         old_app = self.appearance
         old_py = self.py_cfg
         old_web = self.web_cfg
@@ -726,12 +955,13 @@ class MainWindow(QMainWindow):
         self.py_cfg = new_py
         self.web_cfg = new_web
         self.settings_mgr.save(self.cfg, self.appearance, self.files_cfg, self.py_cfg, self.web_cfg)
-
+        self._sync_app_font()
         app_instance = QApplication.instance()
         if app_instance is not None:
             app_instance.setStyleSheet(build_qss(self.appearance))
 
-        self.lbl_model_badge.setText(self.cfg.model_path.name)
+        self._refresh_model_selector()
+        self._apply_model_branding()
         self.composer.set_supported_exts(
             self.files_cfg.supported_image_exts,
             self.files_cfg.supported_text_exts,
@@ -744,9 +974,11 @@ class MainWindow(QMainWindow):
         self.settings_page.update_preview(self.appearance)
 
         if (
-            old_py.enabled != new_py.enabled
+            not _same_path(old_cfg.model_path, new_cfg.model_path)
+            or not _same_path(old_cfg.mmproj_path, new_cfg.mmproj_path)
+            or old_py.enabled != new_py.enabled
             or old_py.extra_instruction != new_py.extra_instruction
-            or old_py.output_dir.resolve() != new_py.output_dir.resolve()
+            or not _same_path(old_py.output_dir, new_py.output_dir)
             or old_web.enabled != new_web.enabled
             or old_web.extra_instruction != new_web.extra_instruction
         ):
@@ -784,7 +1016,7 @@ class MainWindow(QMainWindow):
         self._refresh_output_dir_count()
         self._update_web_toggle_btn()
         self._refresh_tool_panel()
-        self.lbl_status.setText("Zapisano wszystkie ustawienia do settings.json")
+        self._set_status("Zapisano wszystkie ustawienia do settings.json")
 
         if return_to_chat:
             self._switch_tab(self._TAB_CHAT)
@@ -883,6 +1115,7 @@ class MainWindow(QMainWindow):
             self.current_conv.title = cleaned
             self.lbl_title.setText(cleaned)
         self._refresh_sidebar()
+
     def _delete_conversation(self, conv_id: str | None = None) -> None:
         if self._is_busy():
             return
@@ -943,7 +1176,7 @@ class MainWindow(QMainWindow):
             self._web_presearch_context = None
             self._retire_web_worker()
             self.composer.set_running(False)
-            self.lbl_status.setText("Anulowano wyszukiwanie w internecie")
+            self._set_status("Anulowano wyszukiwanie w internecie")
             self._refresh_tool_panel()
             return
         if self.runner.is_running:
@@ -951,14 +1184,17 @@ class MainWindow(QMainWindow):
             return
         if self._web_worker is not None:
             self._retire_web_worker()
-            self.lbl_status.setText("Anulowano wyszukiwanie w internecie")
+            self.composer.set_running(False)
+            self._set_status("Anulowano wyszukiwanie w internecie")
             self._refresh_tool_panel()
             return
         if self._tool_worker is not None:
             self._tool_worker.stop()
-            self.lbl_status.setText("Zatrzymywanie skryptu Python…")
+            self._set_status("Zatrzymywanie skryptu Python…")
 
     def _on_send(self, prompt: str, images: list[Path], files: list[Path]) -> None:
+        if self.runner.is_running:
+            return
         if self._tool_worker is not None:
             QMessageBox.information(
                 self, "Python pracuje", "Poczekaj na zakończenie wykonywania skryptu lub zatrzymaj go."
@@ -985,7 +1221,7 @@ class MainWindow(QMainWindow):
                 return
             self._web_presearch_context = (prompt, images, files)
             self.composer.set_running(True)
-            self.lbl_status.setText("Wyszukiwanie aktualnych informacji w sieci…")
+            self._set_status("Wyszukiwanie aktualnych informacji w sieci…")
             self._start_web_worker([WebAction(kind="search", target=prompt.strip())], mode="presearch")
             return
 
@@ -1052,7 +1288,7 @@ class MainWindow(QMainWindow):
 
     def _on_turn_finished(self, text: str, ok: bool, status_label: str) -> None:
         self.composer.set_running(False)
-        self.lbl_status.setText(status_label)
+        self._set_status(status_label)
         final_text = text.strip() or "(brak odpowiedzi)"
         self.viewport.set_assistant_text(final_text)
         self.viewport.finish_assistant_stream(fallback_if_empty=final_text)
@@ -1068,8 +1304,6 @@ class MainWindow(QMainWindow):
         web_actions = parse_web_actions(final_text) if self.web_cfg.enabled else []
 
         if not py_actions and not web_actions:
-            self._pending_actions.clear()
-            self._web_pending_actions.clear()
             self._fallback_actions = (
                 extract_fallback_python_blocks(final_text) if self.py_cfg.enabled else []
             )
@@ -1086,7 +1320,7 @@ class MainWindow(QMainWindow):
         for act in py_actions:
             if act.kind == "file" and self.py_cfg.auto_save_files and not is_executable_ext(act.filename):
                 s_ok, target, err = save_direct_file(
-                    act, self.py_cfg.output_dir, self.py_cfg.max_file_write_bytes
+                    act, self.py_cfg.output_dir, self._py_max_write_bytes()
                 )
                 if s_ok and target is not None:
                     saved_now.append(target)
@@ -1105,9 +1339,9 @@ class MainWindow(QMainWindow):
 
         if saved_now:
             self._merge_generated_files(saved_now)
-            self.lbl_status.setText(f"Zapisano plików: {len(saved_now)}")
+            self._set_status(f"Zapisano plików: {len(saved_now)}")
         if save_errors:
-            self.lbl_status.setText(f"Błąd zapisu pliku: {save_errors[0]}")
+            self._set_status(f"Błąd zapisu pliku: {save_errors[0]}")
 
         web_auto: list[WebAction] = []
         web_manual: list[WebAction] = []
@@ -1117,8 +1351,10 @@ class MainWindow(QMainWindow):
             else:
                 web_manual = list(web_actions)
 
-        self._pending_actions = py_manual
-        self._web_pending_actions = web_manual
+        if py_actions:
+            self._pending_actions = py_manual
+        if web_actions:
+            self._web_pending_actions = web_manual
 
         if web_auto:
             if py_auto:
@@ -1128,6 +1364,9 @@ class MainWindow(QMainWindow):
             self._start_tool_worker(py_auto)
         else:
             self._refresh_tool_panel()
+
+    def _py_max_write_bytes(self) -> int:
+        return self.py_cfg.max_file_write_bytes
 
     def _preview_pending_actions(self) -> None:
         if not self._pending_actions:
@@ -1177,7 +1416,7 @@ class MainWindow(QMainWindow):
     def _cancel_or_dismiss_tools(self) -> None:
         if self._tool_worker is not None:
             self._tool_worker.stop()
-            self.lbl_status.setText("Zatrzymywanie skryptu Python…")
+            self._set_status("Zatrzymywanie skryptu Python…")
             return
         self._pending_actions.clear()
         self._refresh_tool_panel()
@@ -1194,11 +1433,15 @@ class MainWindow(QMainWindow):
         )
         self._tool_worker.log_line.connect(self._on_stderr)
         self._tool_worker.finished_report.connect(self._on_tool_finished)
-        self.lbl_status.setText("Uruchamianie Pythona lokalnie…")
+        self.composer.set_running(True)
+        self._set_status("Uruchamianie Pythona lokalnie…")
         self._refresh_tool_panel()
         self._tool_worker.start()
 
     def _on_tool_finished(self, report: ExecutionReport) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._tool_worker:
+            return
         worker = self._tool_worker
         worker_conv_id = self._tool_conv_id
         self._tool_worker = None
@@ -1209,7 +1452,7 @@ class MainWindow(QMainWindow):
         if report.saved_files:
             self._merge_generated_files(report.saved_files)
         self._refresh_output_dir_count()
-        self.lbl_status.setText(report.summary)
+        self._set_status(report.summary)
         self._refresh_tool_panel()
 
         if self._shutting_down:
@@ -1227,6 +1470,8 @@ class MainWindow(QMainWindow):
             self._auto_steps_used += 1
             fb = format_feedback_prompt(report, self.py_cfg.max_stdout_chars)
             self._send_turn(fb, [], [])
+        else:
+            self.composer.set_running(False)
 
     def _preview_web_actions(self) -> None:
         if not self._web_pending_actions:
@@ -1266,7 +1511,7 @@ class MainWindow(QMainWindow):
             self._web_presearch_context = None
             self._retire_web_worker()
             self.composer.set_running(False)
-            self.lbl_status.setText("Anulowano wyszukiwanie w internecie")
+            self._set_status("Anulowano wyszukiwanie w internecie")
             self._refresh_tool_panel()
             return
         self._web_pending_actions.clear()
@@ -1301,12 +1546,14 @@ class MainWindow(QMainWindow):
         self._web_worker = worker
         worker.log_line.connect(self._on_stderr)
         worker.finished_report.connect(self._on_web_finished)
-        self.lbl_status.setText("Szukanie w internecie…")
+        self.composer.set_running(True)
+        self._set_status("Szukanie w internecie…")
         self._refresh_tool_panel()
         worker.start()
 
     def _on_web_finished(self, report: WebReport) -> None:
-        if self.sender() is not self._web_worker:
+        sender = self.sender()
+        if sender is not None and sender is not self._web_worker:
             return
         worker = self._web_worker
         worker_conv_id = self._web_conv_id
@@ -1323,7 +1570,7 @@ class MainWindow(QMainWindow):
 
         if report.results:
             self._web_sources = [(r.title or r.url, r.url) for r in report.results if r.url][:8]
-        self.lbl_status.setText(report.summary)
+        self._set_status(report.summary)
         self._refresh_tool_panel()
 
         if report.mode == "presearch" and presearch_ctx is not None:
@@ -1405,7 +1652,6 @@ class MainWindow(QMainWindow):
         self._generated_files = [p for p in self._generated_files if p.is_file()]
         has_files = bool(self._generated_files)
 
-
         self._pending_row.setVisible(py_running or has_py_pending)
         if py_running:
             self.lbl_pending.setText("Wykonywanie skryptu Python / zapis plików…")
@@ -1454,7 +1700,7 @@ class MainWindow(QMainWindow):
         for title, url in self._web_sources:
             short = (title[:31] + "…") if len(title) > 34 else title
             btn_src = QPushButton(f"🔗 {short}")
-            btn_src.setObjectName("GhostBtn")
+            btn_src.setObjectName("FileChipBtn")
             btn_src.setCursor(Qt.PointingHandCursor)
             btn_src.setToolTip(f"{title}\n{url}")
             btn_src.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
@@ -1478,6 +1724,7 @@ class MainWindow(QMainWindow):
             sz = _fmt_size(fp)
             label = f"{fp.name} ({sz})" if sz else fp.name
             btn_open = QPushButton(label)
+            btn_open.setObjectName("FileChipBtn")
             btn_open.setCursor(Qt.PointingHandCursor)
             btn_open.setToolTip(f"Otwórz: {fp}")
             btn_open.clicked.connect(
@@ -1485,14 +1732,14 @@ class MainWindow(QMainWindow):
             )
 
             btn_reveal = QPushButton("📂")
-            btn_reveal.setObjectName("GhostBtn")
+            btn_reveal.setObjectName("FileChipBtn")
             btn_reveal.setFixedWidth(28)
             btn_reveal.setCursor(Qt.PointingHandCursor)
             btn_reveal.setToolTip("Pokaż w Eksploratorze")
             btn_reveal.clicked.connect(lambda _=False, p=fp: self._reveal_file(p))
 
             btn_save_as = QPushButton("💾")
-            btn_save_as.setObjectName("GhostBtn")
+            btn_save_as.setObjectName("FileChipBtn")
             btn_save_as.setFixedWidth(28)
             btn_save_as.setCursor(Qt.PointingHandCursor)
             btn_save_as.setToolTip("Zapisz jako… (np. do Pobrane)")
@@ -1542,7 +1789,7 @@ class MainWindow(QMainWindow):
             return
         try:
             shutil.copy2(src, chosen)
-            self.lbl_status.setText(f"Zapisano kopię: {chosen}")
+            self._set_status(f"Zapisano kopię: {chosen}")
         except Exception as exc:
             QMessageBox.warning(self, "Błąd zapisu", str(exc))
 
@@ -1550,7 +1797,9 @@ class MainWindow(QMainWindow):
         self._shutting_down = True
         if self._tool_worker is not None:
             self._tool_worker.stop()
-            self._tool_worker.wait(2000)
+            if self._tool_worker.isRunning() and not self._tool_worker.wait(1500):
+                self._tool_worker.terminate()
+                self._tool_worker.wait(500)
 
         for w in [self._web_worker, *self._retired_web_workers]:
             if w is None:

@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from .config import PythonToolsConfig
+from .config import PythonToolsConfig, is_self_executable
 
 _OPEN_FENCE_RE = re.compile(r"^\s*(`{3,})\s*([^\r\n`]*?)\s*$")
 _PYTHON_RUN_TAGS = {
@@ -78,8 +79,23 @@ def is_executable_ext(filename: str) -> bool:
     return Path(filename).suffix.lower() in EXECUTABLE_EXTS
 
 
+def resolve_python_exe(python_exe: Path | None) -> Path | None:
+    if python_exe is None or str(python_exe).strip() in ("", "."):
+        return None
+    if is_self_executable(python_exe):
+        return None
+    if python_exe.is_file():
+        return python_exe
+    if len(python_exe.parts) == 1:
+        found = shutil.which(str(python_exe))
+        if found:
+            cand = Path(found).resolve()
+            if not is_self_executable(cand):
+                return cand
+    return None
+
+
 def _iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
-    """Prosty parser bloków Markdown obsługujący zagnieżdżone ``` (3+ backticków)."""
     blocks: list[tuple[str, str]] = []
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     in_fence = False
@@ -108,7 +124,6 @@ def _iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
 
 
 def parse_tool_actions(markdown_text: str) -> list[ToolAction]:
-    """Wyciąga jawne akcje ```python-run oraz ```file:nazwa.ext z odpowiedzi modelu."""
     actions: list[ToolAction] = []
     for info, body in _iter_fenced_blocks(markdown_text):
         stripped_info = info.strip()
@@ -129,7 +144,6 @@ def parse_tool_actions(markdown_text: str) -> list[ToolAction]:
 
 
 def extract_fallback_python_blocks(markdown_text: str) -> list[ToolAction]:
-    """Zwraca zwykłe bloki ```python (nieuruchamiane automatycznie — tylko pod ręczny klik)."""
     blocks: list[ToolAction] = []
     for info, body in _iter_fenced_blocks(markdown_text):
         if not info.strip():
@@ -268,10 +282,14 @@ def _kill_proc_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-def probe_python_env(python_exe: Path) -> str:
-    """Sprawdza wersję Pythona i dostępność popularnych bibliotek do plików."""
-    if not python_exe.is_file():
-        return f"Nie znaleziono pliku wykonywalnego Python:\n{python_exe}"
+def probe_python_env(python_exe: Path | None) -> str:
+    resolved = resolve_python_exe(python_exe)
+    if resolved is None:
+        return (
+            "Nie znaleziono interpretera Python. W wersji .exe wrzuć Python Embeddable "
+            "do folderu 'python\\' obok aplikacji albo wskaż zainstalowany python.exe."
+        )
+    python_exe = resolved
 
     check_code = (
         "import importlib.util, json, sys\n"
@@ -370,8 +388,10 @@ class ToolExecutionWorker(QThread):
             [str(p.resolve()) for p in self._input_files],
             ensure_ascii=False,
         )
+        env["AGENT_OUTPUT_DIR"] = env["GEMMA_OUTPUT_DIR"]
+        env["AGENT_INPUT_FILES"] = env["GEMMA_INPUT_FILES"]
 
-        py_exe = self._py_cfg.python_exe
+        py_exe = resolve_python_exe(self._py_cfg.python_exe)
         timeout_sec = max(5, int(self._py_cfg.timeout_sec))
 
         for idx, action in enumerate(self._actions, start=1):
@@ -391,10 +411,14 @@ class ToolExecutionWorker(QThread):
                     self.log_line.emit(f"[python-tools] BŁĄD zapisu: {err}\n")
                 continue
 
-            if not py_exe.is_file():
+            if py_exe is None:
                 ok = False
                 exit_code = -1
-                msg = f"Nie znaleziono interpretera Python: {py_exe}"
+                hint = self._py_cfg.python_exe or "nie ustawiono"
+                msg = (
+                    f"Nie znaleziono interpretera Python ({hint}). "
+                    "Wskaż python.exe w ustawieniach albo umieść Python Embeddable w folderze 'python\\'."
+                )
                 errors.append(msg)
                 self.log_line.emit(f"[python-tools] BŁĄD: {msg}\n")
                 break
