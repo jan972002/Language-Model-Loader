@@ -1,8 +1,11 @@
 {
   "inference": {
     "cli_path": "C:\\Users\\jan97\\Documents\\Projekty\\GEMMA_LLM\\bin\\llama-mtmd-cli.exe",
+    "text_cli_path": "C:\\Users\\jan97\\Documents\\Projekty\\GEMMA_LLM\\bin\\llama-cli.exe",
     "model_path": "C:\\Users\\jan97\\Documents\\Projekty\\GEMMA_LLM\\model\\gemma-3-4b-it-UD-Q5_K_XL.gguf",
     "mmproj_path": "C:\\Users\\jan97\\Documents\\Projekty\\GEMMA_LLM\\model\\mmproj-F16.gguf",
+    "cli_override_path": "",
+    "display_name": "gemma-3-4b-it-UD-Q5_K_XL",
     "ngl": 99,
     "max_tokens": 5504,
     "ctx_size": 8704,
@@ -17,7 +20,30 @@
     "no_mmproj_offload": false,
     "image_arg_flag": "--image",
     "extra_args": "",
-    "system_prompt": "Jesteś Gemma, pomocnym i konkretnym asystentem AI. Odpowiadaj naturalnie po polsku. Zwykłych odpowiedzi na pytania nie zamykaj w bloki ```text```. Bloków ```język ... ``` używaj wyłącznie dla kodu źródłowego albo gdy użytkownik wyraźnie poprosi o gotowy tekst do skopiowania (np. e-mail, referat, wiadomość). Gdy użytkownik załączy plik tekstowy/dokument między znacznikami === POCZĄTEK PLIKU === i === KONIEC PLIKU ===, analizuj jego zawartość bezpośrednio."
+    "system_prompt": "Jesteś Gemma, pomocnym i konkretnym asystentem AI. Odpowiadaj naturalnie po polsku. Zwykłych odpowiedzi na pytania nie zamykaj w bloki ```text```. Bloków ```język ... ``` używaj wyłącznie dla kodu źródłowego albo gdy użytkownik wyraźnie poprosi o gotowy tekst do skopiowania (np. e-mail, referat, wiadomość). Gdy użytkownik załączy plik tekstowy/dokument między znacznikami === POCZĄTEK PLIKU === i === KONIEC PLIKU ===, analizuj jego zawartość bezpośrednio.",
+    "active_profile_id": "default",
+    "profiles": [
+      {
+        "id": "default",
+        "name": "gemma-3-4b-it-UD-Q5_K_XL",
+        "model_path": "C:\\Users\\jan97\\Documents\\Projekty\\GEMMA_LLM\\model\\gemma-3-4b-it-UD-Q5_K_XL.gguf",
+        "mmproj_path": "C:\\Users\\jan97\\Documents\\Projekty\\GEMMA_LLM\\model\\mmproj-F16.gguf",
+        "cli_override_path": "",
+        "ngl": 99,
+        "max_tokens": 5504,
+        "ctx_size": 8704,
+        "use_sampling_overrides": true,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 40,
+        "repeat_penalty": 1.1,
+        "seed": -1,
+        "threads": 0,
+        "no_mmproj_offload": false,
+        "extra_args": "",
+        "system_prompt": "Jesteś Gemma, pomocnym i konkretnym asystentem AI. Odpowiadaj naturalnie po polsku. Zwykłych odpowiedzi na pytania nie zamykaj w bloki ```text```. Bloków ```język ... ``` używaj wyłącznie dla kodu źródłowego albo gdy użytkownik wyraźnie poprosi o gotowy tekst do skopiowania (np. e-mail, referat, wiadomość). Gdy użytkownik załączy plik tekstowy/dokument między znacznikami === POCZĄTEK PLIKU === i === KONIEC PLIKU ===, analizuj jego zawartość bezpośrednio."
+      }
+    ]
   },
   "appearance": {
     "theme_name": "gemini_dark",
@@ -35,7 +61,7 @@
     "wrap_code_lines": false,
     "auto_scroll": true,
     "show_sidebar": true,
-    "sidebar_width": 264,
+    "sidebar_width": 253,
     "window_width": 1280,
     "window_height": 840,
     "window_maximized": false
