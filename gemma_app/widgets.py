@@ -767,19 +767,6 @@ class ComposerBox(QFrame):
         if files:
             self.add_paths([Path(f) for f in files])
 
-    def add_paths(self, paths: list[Path]) -> None:
-        for raw in paths:
-            p = raw.resolve()
-            if not p.is_file():
-                continue
-            if p.suffix.lower() in SUPPORTED_IMAGE_EXTS:
-                if p not in self._images:
-                    self._images.append(p)
-            else:
-                if p not in self._files:
-                    self._files.append(p)
-        self._refresh_chips()
-
     def _remove_attachment(self, kind: str, path: Path) -> None:
         if kind == "img" and path in self._images:
             self._images.remove(path)
@@ -804,21 +791,6 @@ class ComposerBox(QFrame):
             self.chips_layout.addWidget(chip)
         self.chips_layout.addStretch()
         self.chip_scroll.setVisible(has_any)
-
-    def _pick_images(self) -> None:
-        files, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Wybierz zdjęcia",
-            "",
-            "Obrazy (*.png *.jpg *.jpeg *.webp *.bmp);;Wszystkie pliki (*.*)",
-        )
-        if files:
-            self.add_paths([Path(f) for f in files])
-
-    def _pick_files(self) -> None:
-        files, _ = QFileDialog.getOpenFileNames(self, "Wybierz pliki", "", "Wszystkie pliki (*.*)")
-        if files:
-            self.add_paths([Path(f) for f in files])
 
     def _emit_send(self) -> None:
         prompt = self.input_edit.toPlainText().strip()

@@ -13,6 +13,16 @@ from .file_extractor import extract_file
 from .python_tools import build_tool_prompt_addon
 from .storage import ChatMessage
 
+
+
+from .config import FilesAndLimitsConfig, InferenceConfig, PythonToolsConfig, WebSearchConfig
+from .file_extractor import extract_file
+from .python_tools import build_tool_prompt_addon
+from .storage import ChatMessage
+from .web_search import build_web_prompt_addon
+
+
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _PROMPT_END_RE = re.compile(r"(?:^|\n)> $")
@@ -229,6 +239,7 @@ class LlamaProcessRunner(QObject):
         has_images_now: bool,
         include_context: bool,
         max_prompt_chars: int,
+        web_cfg: WebSearchConfig | None = None,
     ) -> str:
         tail_prefix = "Aktualne pytanie: " if include_context else ""
         if prepared_files and not has_images_now:
@@ -268,6 +279,15 @@ class LlamaProcessRunner(QObject):
                 "instrukcja Python",
             )
             remaining = max(0, remaining - len(tool_part) - 8)
+
+        web_part = ""
+        if include_context and web_cfg and web_cfg.enabled:
+            web_part, _ = _truncate_text(
+                build_web_prompt_addon(web_cfg),
+                min(remaining, 1200),
+                "instrukcja Internet",
+            )
+            remaining = max(0, remaining - len(web_part) - 8)
 
         file_parts: list[str] = []
         if prepared_files:
@@ -310,7 +330,7 @@ class LlamaProcessRunner(QObject):
                 recent_lines.reverse()
                 hist_part = "Historia rozmowy:\n" + "\n".join(recent_lines)
 
-        sections = [p for p in [sys_part, tool_part, hist_part, *file_parts, tail] if p]
+        sections = [p for p in [sys_part, tool_part, web_part, hist_part, *file_parts, tail] if p]
         return "\n\n".join(sections)
 
     def _build_launch_args(self, cfg: InferenceConfig) -> list[str]:
@@ -352,6 +372,7 @@ class LlamaProcessRunner(QObject):
         files_cfg: FilesAndLimitsConfig | None = None,
         py_cfg: PythonToolsConfig | None = None,
         tool_input_files: list[Path] | None = None,
+        web_cfg: WebSearchConfig | None = None,
     ) -> bool:
         if self.is_running:
             self.validation_failed.emit("Model właśnie pracuje. Kliknij Stop, aby przerwać.")
@@ -436,6 +457,7 @@ class LlamaProcessRunner(QObject):
             has_images_now=bool(prepared_images),
             include_context=include_context,
             max_prompt_chars=max_prompt_chars,
+            web_cfg=web_cfg,
         )
 
         self._last_turn_tokens = _estimate_tokens(prompt_text, cpt) + image_tokens + 40
