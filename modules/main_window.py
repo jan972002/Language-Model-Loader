@@ -60,7 +60,7 @@ from .theme import build_qss, get_palette
 from .web_search import WebAction, WebReport, WebSearchWorker, parse_web_actions
 from .widgets import ChatViewport, ComposerBox, ConversationListWidget, ConfirmDialog, CustomTitleBar, TextInputDialog
 
-_APP_WINDOW_TITLE = "LLM Desktop Launcher"
+_APP_WINDOW_TITLE = "Language Model Launcher"
 _QUANT_TAIL_RE = re.compile(
     r"[-_.]?(?:ud[-_])?(?:i?q[1-8](?:_[a-z0-9]+)*|bf16|fp16|f16|f32|fp32|mxfp4|fp8)$",
     re.IGNORECASE,
@@ -418,7 +418,7 @@ class MainWindow(QMainWindow):
         side_lay.setContentsMargins(12, 14, 12, 12)
         side_lay.setSpacing(10)
 
-        self.lbl_brand = QLabel("LLM · LOCAL")
+        self.lbl_brand = QLabel("LML")
         self.lbl_brand.setObjectName("AppBrand")
         side_lay.addWidget(self.lbl_brand)
 
@@ -789,7 +789,7 @@ class MainWindow(QMainWindow):
     def _apply_model_branding(self) -> None:
         display_name = self._assistant_display_name()
         self.title_bar.set_title(_APP_WINDOW_TITLE)
-        self.lbl_brand.setText("LLM · LOCAL")
+        self.lbl_brand.setText("LML")
         self.lbl_brand.setToolTip(str(self.cfg.model_path))
         self.viewport.set_assistant_name(display_name, update_existing=True)
         self.composer.set_assistant_name(display_name)
